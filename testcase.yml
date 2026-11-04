@@ -1,0 +1,23 @@
+compile:
+  commands: make
+
+run:
+  commands: ./mydb
+  flags:
+    - query
+    - data
+    - join
+    - pk
+    - fk
+    - comb
+    - index
+    - mj
+    - mjo
+    - aggregate
+    - fuzzy
+    - group
+    - nest
+    - order
+    - date
+    - unique
+    - "null"
