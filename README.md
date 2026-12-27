@@ -73,4 +73,23 @@ sh tools/semantic/setup.sh
 .semantic-local/venv/bin/python tools/semantic/vector.py '删除父记录会影响子表吗？' --min 0.6
 ```
 
-默认用临时库加载 notes.sql。--text 按空行拆分 UTF-8 文本，--data 可读取已有目录中的 lab.notes(id,body)。脚本从 mydb 读取记录，计算向量余弦相似度后筛选和排序。它独立于 C++ 引擎，不增加 SQL 语法，不参与 make。
+默认用临时库加载 notes.sql。--text 按空行拆分 UTF-8 文本，--data 可读取已有目录中的 lab.notes(id,body)。脚本从 mydb 读取记录，计算向量余弦相似度后筛选和排序。
+
+也可以直接用 SQL 对当前库的 VARCHAR 列排序。在项目根目录完成上述安装后运行：
+
+```sh
+D=$(mktemp -d)
+./mydb -b --data_dir "$D" < tools/semantic/notes.sql
+./mydb --data_dir "$D"
+```
+
+```sql
+USE lab;
+EXPLAIN SELECT body FROM notes WHERE id = 4;
+SELECT id, body FROM notes WHERE body IS NOT NULL
+ORDER BY SEMANTIC_SIMILARITY(body, '删除父记录会影响子表吗？') DESC LIMIT 1;
+```
+
+第一条查询的计划应显示 IndexSeek，第二条应返回第 4 条笔记。EXPLAIN 只展示各表预计的扫描或索引访问方式，连接按外层整数键可用来估计，子查询结果不会预先求值。
+
+语义函数仅支持非聚合查询的 ORDER BY。执行器先做 WHERE 过滤，再通过临时文件把非 NULL 文本交给本地 Python 进程分批计算余弦相似度，最后排序、分页。降序时 NULL 排在最后。每次查询重新编码，单段含特殊标记最多 512 token，适合小规模演示。普通 SQL 无需安装模型。用 python3 tools/semantic/test_sql.py 复测。

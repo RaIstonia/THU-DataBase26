@@ -41,6 +41,7 @@ private:
     std::vector<ChildRows> findChildRows(Table* parent, const Row& row);
 
     // ---- select.cpp ----
+    QueryResult explain(SelectStmt q);
     QueryResult runSelect(SelectStmt q);
     std::vector<RID> matchRows(Table* t, const std::vector<Condition>& where);
     void bindSelect(SelectState& st);

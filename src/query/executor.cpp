@@ -68,6 +68,8 @@ QueryResult Executor::execute(Statement& s)
         return deleteRows(s);
     case ST_UPDATE:
         return updateRows(s);
+    case ST_EXPLAIN:
+        return explain(*s.select);
     case ST_SELECT:
         return runSelect(*s.select);
 

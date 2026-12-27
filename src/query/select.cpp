@@ -39,6 +39,7 @@ struct SelectState {
     vector<RID> rids;
 
     // DELETE / UPDATE 只想知道哪些行满足条件
+    bool planning = false;
     bool onlyRids = false;
     vector<RID> matched;
 
@@ -128,6 +129,11 @@ void Executor::bindSelect(SelectState& st)
     }
     for (OrderItem& o : q.orderBy) {
         bindColumn(st, o.col);
+        if (!o.question.empty()) {
+            if (st.isAgg || st.tables[o.col.t]->meta.columns[o.col.c].type != TYPE_VARCHAR) {
+                throw runtime_error("Semantic ordering needs a VARCHAR column without aggregation");
+            }
+        }
     }
 
     for (Condition& c : q.where) {
@@ -136,6 +142,10 @@ void Executor::bindSelect(SelectState& st)
 
         // 子查询和外面没有关系，先执行一遍，结果变成常量
         if (c.sub != nullptr) {
+            if (st.planning) {
+                explain(*c.sub);
+                continue;
+            }
             QueryResult sub = runSelect(*c.sub);
             if (sub.header.size() != 1) {
                 throw runtime_error("Subquery must return exactly one column");
@@ -185,6 +195,14 @@ void Executor::bindSelect(SelectState& st)
     }
 
     st.rows.resize(st.tables.size());
+    // 计划阶段没有外表记录，只用列类型判断连接能否走索引。
+    if (st.planning) {
+        for (int i = 0; i < (int)st.tables.size(); i++) {
+            for (const Column& col : st.tables[i]->meta.columns) {
+                st.rows[i].push_back(col.type == TYPE_INT ? makeInt(0) : makeNull(col.type));
+            }
+        }
+    }
     st.rids.resize(st.tables.size());
 }
 
@@ -306,7 +324,7 @@ static bool getBound(SelectState& st, const Condition& c, int depth, int colNo, 
 //   先找一个"每一列都有等值条件"的索引，用等值查找；
 //   没有的话，再找一个单列索引上有范围条件的，用范围查找；
 //   都没有就返回 false，外面去全表扫描。
-static bool useIndex(SelectState& st, int depth, vector<RID>& rids)
+static bool useIndex(SelectState& st, int depth, vector<RID>& rids, string* plan = nullptr)
 {
     Table* t = st.tables[depth];
     const vector<Condition>& where = st.q->where;
@@ -333,7 +351,11 @@ static bool useIndex(SelectState& st, int depth, vector<RID>& rids)
             }
         }
         if (ok) {
-            rids = t->lookup(i, key);
+            if (plan) {
+                *plan = "IndexSeek " + t->meta.name + " using " + t->meta.indexes[i].name;
+            } else {
+                rids = t->lookup(i, key);
+            }
             return true;
         }
     }
@@ -368,7 +390,11 @@ static bool useIndex(SelectState& st, int depth, vector<RID>& rids)
             }
         }
         if (found) {
-            rids = t->lookupRange(i, low, high);
+            if (plan) {
+                *plan = "IndexRange " + t->meta.name + " using " + t->meta.indexes[i].name;
+            } else {
+                rids = t->lookupRange(i, low, high);
+            }
             return true;
         }
     }
@@ -528,6 +554,8 @@ static Value finishAggregate(SelectState& st, const SelectItem& item, const AggS
     return a.best;   // MIN / MAX
 }
 
+void semanticScores(vector<Row>& keys, int column, const string& question);
+
 static QueryResult makeResult(SelectState& st)
 {
     SelectStmt& q = *st.q;
@@ -577,6 +605,12 @@ static QueryResult makeResult(SelectState& st)
         }
     }
 
+    for (int k = 0; k < (int)q.orderBy.size(); k++) {
+        if (!q.orderBy[k].question.empty()) {
+            semanticScores(keys, k, q.orderBy[k].question);
+        }
+    }
+
     // ORDER BY：对下标排序，稳定排序保证相等的行保持原来的顺序
     vector<int> order;
     for (int i = 0; i < (int)rows.size(); i++) {
@@ -604,7 +638,30 @@ static QueryResult makeResult(SelectState& st)
     return r;
 }
 
-// ======================= 对外的两个入口 =======================
+// ======================= 查询入口 =======================
+
+QueryResult Executor::explain(SelectStmt q)
+{
+    SelectState st;
+    st.q = &q;
+    st.planning = true;
+    bindSelect(st);
+
+    QueryResult result;
+    result.header = {"plan"};
+    vector<RID> unused;
+    for (int i = 0; i < (int)q.tables.size(); i++) {
+        string plan = "Scan " + q.tables[i];
+        useIndex(st, i, unused, &plan);
+        result.rows.push_back({makeString(plan)});
+    }
+    for (const OrderItem& item : q.orderBy) {
+        if (!item.question.empty()) {
+            result.rows.push_back({makeString("Semantic sort " + item.col.name)});
+        }
+    }
+    return result;
+}
 
 QueryResult Executor::runSelect(SelectStmt q)
 {

@@ -62,6 +62,7 @@ struct SelectItem {
 struct OrderItem {
     ColumnRef col;
     bool desc = false;
+    std::string question;
 };
 
 struct SelectStmt {
@@ -78,7 +79,7 @@ enum StmtType {
     ST_CREATE_DB, ST_DROP_DB, ST_SHOW_DBS, ST_USE_DB,
     ST_SHOW_TABLES, ST_SHOW_INDEXES,
     ST_CREATE_TABLE, ST_DROP_TABLE, ST_DESC,
-    ST_LOAD, ST_INSERT, ST_DELETE, ST_UPDATE, ST_SELECT,
+    ST_LOAD, ST_INSERT, ST_DELETE, ST_UPDATE, ST_SELECT, ST_EXPLAIN,
     ST_ADD_INDEX, ST_DROP_INDEX,
     ST_ADD_PRIMARY, ST_DROP_PRIMARY,
     ST_ADD_FOREIGN, ST_DROP_FOREIGN,
