@@ -4,3 +4,6 @@ mydb
 .test-data/
 .*.sql
 .bulk.csv
+
+.study-local/
+.semantic-local/
