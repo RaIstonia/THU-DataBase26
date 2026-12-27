@@ -288,6 +288,10 @@ Statement Parser::parse()
             s.where = parseWhere();
         }
     }
+    else if (acceptWord("EXPLAIN")) {
+        s.type = ST_EXPLAIN;
+        s.select = parseSelect();
+    }
     else if (isWord("SELECT")) {
         s.type = ST_SELECT;
         s.select = parseSelect();
@@ -524,7 +528,19 @@ SelectStmt* Parser::parseSelect()
         expectWord("BY");
         do {
             OrderItem o;
-            o.col = column();
+            if (isWord("SEMANTIC_SIMILARITY") && tokens[pos + 1].text == "(") {
+                pos++;
+                expectSymbol("(");
+                o.col = column();
+                expectSymbol(",");
+                if (peek().type != TK_STRING || peek().text.empty()) {
+                    error();
+                }
+                o.question = tokens[pos++].text;
+                expectSymbol(")");
+            } else {
+                o.col = column();
+            }
             if (acceptWord("DESC")) {
                 o.desc = true;
             } else {

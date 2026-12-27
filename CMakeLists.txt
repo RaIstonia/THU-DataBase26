@@ -17,6 +17,7 @@ add_executable(mydb
     src/parser/parser.cpp
     src/query/executor.cpp
     src/query/select.cpp
+    src/query/semantic.cpp
     src/main.cpp
 )
 target_include_directories(mydb PRIVATE src)
