@@ -50,7 +50,7 @@ Catalog 和 Executor 在输入循环之前构造。Executor 保存 Catalog 的�
 考虑 WHERE name = 'Alice Lee'。引号内的空格属于姓名，如果简单按空格切分就会把一个常量拆成两份。分词器在这里承担了保护字符串边界的工作。
 +第二步，按语法装入对象
 parse 根据开头决定解析哪类语句。parseSelect 读选择项和 FROM 列表，遇到 WHERE 就进一步读条件。小函数各自消费自己负责的一段输入，遇到子查询时可以再次进入 parseSelect，这就是这里的递归下降。这个实现的多个 WHERE 条件用 AND 连接，不能随意把示例换成复杂 OR 表达式。
-@parser.cpp 461 496
+@parser.cpp 465 500
 |字段|例子中的内容|执行时要解决的事
 |items|name|最终复制哪一列
 |tables|student|找出对应 Table
@@ -60,8 +60,8 @@ Condition 用 rightIsColumn 区分右侧的列和值。id = 1 可以立即得到
 @parser.h 21 51
 +第三步，给列名找到实际位置
 假设有人写 SELECT height FROM student。单看语句结构完全合理，只有查询表定义才能发现没有 height。bindSelect 先按 FROM 取表，再把查询列、分组列、排序列、条件列交给绑定逻辑。bindColumn 查找匹配的列，未找到时报错，省略表名而命中多张表时也会报歧义。
-@select.cpp 53 81
-@select.cpp 104 136
+@select.cpp 54 82
+@select.cpp 105 142
 表号 t 和列号 c 从 0 开始。当前查询只有 student，因此 name 变成 (0,1)，age 变成 (0,2)，id 变成 (0,0)。当 st.rows[0] 放入 Alice 这一行时，取姓名等价于读 st.rows[0][1]。列号在这次查询中不变，变化的是当前行。
 !可复现实验　依次运行下面三句。第一句缺少选择项，第二句无法绑定列，第三句可以执行但找不到行。把错误和空结果区分开，会比记住报错英文更有用。
 ~SELECT FROM student;↵SELECT height FROM student;↵SELECT name FROM student WHERE id = 9;
@@ -78,8 +78,8 @@ USE 使 Catalog 打开目标库已有的表。表对象把元数据、记录文�
 @catalog.cpp 91 113
 +跟踪第一次插入
 回到第一讲插入 Alice 的时刻。insertRows 拿到的是语句中的值，先按目标列检查并转换，再由 checkRow 验证跨行关系。主键检查的逻辑很直接，用待写学号去已有索引查，若已属于其他记录就拒绝。插入时没有“自己”，更新时要排除正在修改的那一行。
-@executor.cpp 169 188
-@executor.cpp 97 134
+@executor.cpp 171 190
+@executor.cpp 99 136
 现在换成插入成绩 (1,90)。检查的方向反过来了。学生表中必须存在学号 1，因而沿外键定义找到父表，再查父表主键索引。两次插入 (1,90) 和 (1,85) 都引用同一个学生，外键本身没有要求成绩表的 sid 唯一。
 +先得到地址，再登记索引
 @table.cpp 132 142
@@ -134,22 +134,22 @@ PageFile 以 8192 字节为单位访问文件。页号为 0 时从文件开头�
 !把三种编号写到纸上　学号是用户数据；RID.page 指向数据文件的一页；树内部的孩子页号指向索引文件的一页。即使三个数字碰巧相同，也不能互相替代。
 #选择索引与回表
 +先看只有三步的总控函数
-@select.cpp 609 616
+@select.cpp 666 673
 bindSelect 准备表、列和条件；enumerate 逐步找到满足要求的行；makeResult 整理输出。st 是三步共享的工作区。读下面两个循环时，请一直分清“遍历索引定义”和“遍历数据行”。前者通常只有几项，后者可能有几十万行。
 +第一轮寻找完整等值键
 ~SELECT name FROM student WHERE age > 18 AND id = 1;
 useIndex 先从表的元数据取每一个索引。对某个索引的每一列，它都在 WHERE 条件中寻找一个可以使用的等号。age > 18 只能提供下界，不能给出唯一键值。id = 1 则提供完整的主键，于是 lookup 直接得到一批 RID。两个条件在 SQL 中交换书写位置，这个例子的选择仍然一样。
-@select.cpp 309 339
+@select.cpp 327 361
 联合索引 (a,b) 可以把键理解为两个整数按先后组成的有序对。a = 3 AND b = 5 给出完整的 (3,5)。只有 a = 3 时，当前代码不会利用这棵联合树做前缀扫描。若有多个完整匹配的索引，返回元数据中先遇到的那个。这里没有统计信息或代价估算。
 +第二轮才尝试单列范围
 假设把条件换成 age > 18 AND age <= 21 AND age >= 20。整数大于 18 等价于至少 19，再与至少 20 相交，最后得到 [20,21]。代码用 max 提高下界、min 降低上界，统一交给 lookupRange。没有合适的索引时 useIndex 才返回 false。
-@select.cpp 341 376
+@select.cpp 363 402
 +两个返回通道决定是否扫表
 |useIndex 返回|rids|接下来发生什么
 |true|一个或多个位置|逐个 getRow，检查其余条件
 |true|空|索引已经证明无匹配，循环零次
 |false|未提供候选集|按页读取所有有效行
-@select.cpp 382 416
+@select.cpp 408 442
 索引命中只说明主键是 1。把年龄限制换成 age > 20，树还会给出相同的位置；回表读到 20，rowPasses 才能把它排除。两个分支都会调用 rowPasses，目的就是让结果遵守完整的 WHERE。本讲开头的交互示意可对照这三种路径。
 !实际验证　先执行下方第一句，再删年龄索引并重复查询。两次结果都应为 Bob。结果相同只能证明答案一致。要证明访问路径改变，请对照 useIndex 的两次循环，或在调试器里观察其返回值。执行最后一句恢复练习环境。
 ~SELECT name FROM student WHERE age > 20;↵ALTER TABLE student DROP INDEX ix_age;↵SELECT name FROM student WHERE age > 20;↵ALTER TABLE student ADD INDEX ix_age (age);
@@ -159,13 +159,13 @@ useIndex 先从表的元数据取每一个索引。对某个索引的每一列�
 先暂时忘掉索引。两张表各取一行共有 2 × 3 = 6 种组合。只有 Alice 配 90 和 Alice 配 85 同时满足两条条件。下面是等价思路的伪代码，实际源码用同一个函数递归处理任意层数。
 ~for 学生 in student:↵    如果 学生.id != 1，跳过这名学生↵    for 成绩 in score:↵        如果 成绩.sid == 学生.id:↵            输出 学生.name 和 成绩.grade
 depth 是当前正在取第几张表，st.rows 存各层已经选好的行。进入下一层时保留前面各行。返回上一层时，当前循环继续取下一个候选。当 depth 等于表的数量，所有位置都已填好，调用 emitRow 输出一次。单表查询也走这条路，只需要填一个位置。
-@select.cpp 382 415
+@select.cpp 408 441
 +条件什么时候能判断
 绑定时给每个条件记录 condDepth。student.id = 1 只用到表 0，取到学生便可判断。student.id = score.sid 同时用表 0 和表 1，最早在第 1 层才能完整判断。取两侧表号的最大值，就是最后一个必需输入出现的位置。
-@select.cpp 179 189
-@select.cpp 260 274
+@select.cpp 189 207
+@select.cpp 278 292
 把外层条件尽早判断叫作谓词下推。Bob 在外层失败，就不必再为 Bob 枚举成绩。这里还有第二种节约：取到 Alice 以后，内层要比较的 student.id 已经是常量 1，可以把连接条件用于查 score.sid 的外键索引。前者减少进入内层的次数，后者减少每次内层要读的行数。
-@select.cpp 275 308
+@select.cpp 293 326
 getBound 还要处理比较方向。假设外层值 x 已知，当前列 y 在右边，x < y 要转为 y > x。相等比较反过来仍然相等。若另一张表尚未取值，或者输入不是可用的非空整数，就不能把它当作当前索引的已知边界。
 |策略示意|外层候选|内层候选累计
 |全部组合后再过滤|2|6
@@ -176,8 +176,8 @@ getBound 还要处理比较方向。假设外层值 x 已知，当前列 y 在�
 +投影与排序使用不同的列
 ~SELECT name FROM student ORDER BY age DESC LIMIT 1 OFFSET 0;
 结果只展示姓名，要选出年龄最大的学生却还需要年龄。emitRow 分别保存 outRows 和 outKeys。可以把它们写成两列草稿，第一行 Alice 和 20，第二行 Bob 和 21。makeResult 对行下标稳定排序得到 [1,0]，从位置 0 取一条，因此展示 Bob。把 OFFSET 改成 1 就得到 Alice。LIMIT 在结果阶段生效，不能推断前面只查了一行。
-@select.cpp 421 448
-@select.cpp 574 607
+@select.cpp 447 474
+@select.cpp 602 641
 +分组是给每组维护一份草稿
 ~SELECT sid,AVG(grade) FROM score GROUP BY sid;
 普通查询每得到一组符合条件的输入就可以保存一行输出。分组查询先算出组名，再找到这组自己的状态。这里用分组列的值拼出字符串作为映射的键，空值有独立标记。每碰到一条成绩，更新所属组的累计值。
@@ -186,19 +186,19 @@ getBound 还要处理比较方向。假设外层值 x 已知，当前列 y 在�
 |(1,85)|175 / 2|尚未创建
 |(2,88)|175 / 2|88 / 1
 最后 finishAggregate 才做除法，得出 87.50 和 88.00。保存总和与次数很重要。若把前两条的平均值与第三条再直接平均，第三条的权重就会变成一半，导致错误。COUNT(*) 每行都加一；COUNT(grade) 和 AVG(grade) 遇到空成绩会跳过。因此一组全为空时，COUNT(grade) 为 0，AVG 返回 NULL。
-@select.cpp 449 469
-@select.cpp 479 529
+@select.cpp 475 495
+@select.cpp 505 555
 +让复杂条件回到普通的行判断
 ~SELECT name FROM student WHERE id IN (SELECT sid FROM score WHERE grade > 89);↵SELECT name FROM student WHERE name LIKE 'A%';
 第一句的内层查询不依赖外层学生，只返回一个值 1。绑定期间先执行它，把 IN 子查询换成常量列表，后面按列表比较。若两个学生成绩都超过 89，列表就有两个学号。它不会因此自动改成两次主键索引查找。
-@select.cpp 137 159
+@select.cpp 143 169
 第二句里 A 必须逐字节匹配，百分号可以消费从零到多个字节，递归尝试剩余模式。下划线只消费一个字节，所以遇到 UTF-8 汉字时不能想当然地以为一个下划线能匹配一个汉字。
-@select.cpp 194 233
+@select.cpp 212 251
 !空值实验　执行下面两句。第一句的普通比较遇到 NULL 就不能通过。第二句显式检查是否有值，目前两个学生都保留。这里讲的是 WHERE 如何决定保留一行。
 ~SELECT name FROM student WHERE age = NULL;↵SELECT name FROM student WHERE age IS NOT NULL;
 #更新、删除与外键级联
 +找目标和修改目标分成两步
-@select.cpp 619 631
+@select.cpp 676 688
 UPDATE 和 DELETE 都需要找到符合 WHERE 的记录。matchRows 构造一个简化的查询，设置 onlyRids，再使用相同的绑定和枚举。emitRow 遇到标记就只保存位置。先收集位置能避免一边遍历同一个索引一边改动它。这份清单的用途与 SELECT 给用户看的列不同。
 +改名字时，主键索引为什么也要写
 ~UPDATE student SET name = 'Alice Lee' WHERE id = 1;↵SELECT name FROM student WHERE id = 1;
@@ -208,19 +208,19 @@ UPDATE 和 DELETE 都需要找到符合 WHERE 的记录。matchRows 构造一个
 +改学号时，还要处理另一张表
 ~UPDATE student SET id = 3 WHERE id = 1;↵SELECT * FROM score;
 先取 oldRow 和 newRow 比较主键列。只有主键变化才进入查找子行的分支。findChildRows 用旧学号 1 在子表外键索引中查出两条成绩。一定要用旧值，因为此时成绩中的 sid 尚未更新。若存在引用且没有允许级联更新，就会拒绝操作。
-@executor.cpp 140 167
-@executor.cpp 278 315
+@executor.cpp 142 169
+@executor.cpp 280 317
 检查通过后更新父表，再用新主键覆盖对应子行中的外键。其他列保持原样。成绩从 (1,90)、(1,85)、(2,88) 变为 (3,90)、(3,85)、(2,88)。普通的改名没有触发这个过程。
 +删除时先处理子行
 ~DELETE FROM student WHERE id = 3;↵SELECT * FROM score;↵SELECT * FROM student;
 现在引用 3 的两条成绩必须跟着删除。deleteWithCascade 沿引用关系先处理子行，再删父行。Table::deleteRow 在单表内部清理索引项，最后清掉记录槽。学生表剩下 Bob，成绩表只剩 (2,88)。这个顺序维护了正常执行下的引用关系。多个文件先后更新，代码没有提供中途断电后整组操作自动撤销的保证。
-@executor.cpp 189 217
+@executor.cpp 191 219
 @table.cpp 144 154
 !验证持久化　输入 exit 回到刚才的终端。再次运行 ./mydb --data_dir "$D"。输入 USE school; 再执行 SELECT * FROM score;。如果还是 (2,88)，说明这个例子的修改在进程退出后仍能读到。不要重新创建空目录。
 #从现场结果回到源码
 +怎样读批量导入
 LOAD 的主要成本来自大量重复工作。逐行执行完整 INSERT 时，每次都要维护现有索引。loadFile 则按行读文件，把逗号分开的字段按列类型转换，调用 appendRowNoIndex 先写记录，最后统一 rebuildAllIndexes。当前切分没有处理引号内逗号，也没有沿用 insertRows 的整套逐行约束检查。准备演示数据时应选格式规整、满足约束的文件。
-@executor.cpp 341 378
+@executor.cpp 343 380
 BPlusTree::build 拿到键和 RID 的集合，先排序，再从左向右形成叶层，随后逐层组织父节点。对比第六讲的逐条分裂，批建一次就知道完整顺序，代价是排序前需要保存这些项。
 @bplus_tree.cpp 339 370
 +怎样把 CI 开关对应到学过的代码
@@ -261,4 +261,16 @@ BPlusTree::build 拿到键和 RID 的集合，先排序，再从左向右形成�
 +选读附记，最后一个现场实验
 核心程序可以独立完成上面的过程。另一个 Python 示例从 mydb 的 lab.notes 读取编号和文本，在本机把文本和问题各自编码成 512 个数字。将每个向量除以自己的长度后，两个单位向量的点积就等于夹角余弦。每个文本块都参与打分，按分数从高到低取前 k 条，阈值还可以排除低分项。
 @vector.py 58 80
-假设两段文字分别是“允许删除”和“不允许删除”，它们用词很接近，向量也可能很接近。按相似度排名无法保证正确判断这两句话的真假。这个脚本是外部检索原型，未加入 Parser 和 Executor。读完核心代码后，有需要再到现场演练第 09 步操作。
+假设两段文字分别是“允许删除”和“不允许删除”，它们用词很接近，向量也可能很接近。按相似度排名无法保证正确判断这两句话的真假。SQL 排序也复用这个编码器。读完核心代码后，有需要再到现场演练第 09 步操作。
+
++用执行计划检查自己的判断
+EXPLAIN SELECT body FROM notes WHERE id = 4 会显示 IndexSeek。把等号改成大于号会变成 IndexRange。去掉条件就只剩 Scan。三次都走 bindSelect 和 useIndex，计划模式只记录访问方式，跳过实际查树和行枚举。连接中的外表值按列类型估计，遇到 NULL 时实际访问方式可能变化。
+@select.cpp 643 663
++跟踪一次语义排序
+执行 SELECT id FROM notes ORDER BY SEMANTIC_SIMILARITY(body,'删除父记录会影响子表吗？') DESC LIMIT 1。虽然输出只要 id，排序仍需要 body。解析器把列名和问题分开存，绑定阶段检查列类型。
+@parser.cpp 528 549
+每条通过 WHERE 的记录有一行输出和一行排序键。C++ 把问题写在最前面，然后按行写文本，跳过 NULL。Python 每批读取至多 16 段，按原顺序返回分数。C++ 依次替换非空排序键，原始输出行保持不动。
+@semantic.cpp 21 44
+@semantic.cpp 45 73
+@select.cpp 608 630
+为什么 LIMIT 1 仍要为所有候选算分？因为没有向量索引，最后一个候选也可能最相关。所以先用普通条件减少候选很有用。此处只支持非聚合查询的排序，阈值演示在单独的 Python 工具中。

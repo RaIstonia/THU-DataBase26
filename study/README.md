@@ -25,6 +25,6 @@ sh tools/semantic/setup.sh
 
 默认样例和 --text 都使用临时库。UTF-8 文本以空行分段，单段最多 2000 字节且含特殊标记不超过 512 token，示例导入不支持单引号、反斜杠或独立的 NULL。用 --data 指定已有目录时读取 lab.notes(id,body)，要求整数编号和单行非空值文本。
 
-Python 每次重新编码并扫描全部向量，适合小样例。--test 检查四个问题第一名的段号。相似度仅用于排序，不能验证事实。演示没有在 SQL 引擎内增加算子。
+Python 每次重新编码并扫描全部向量，适合小样例。--test 检查四个问题第一名的段号。相似度仅用于排序，不能验证事实。SQL 演练见根目录 README 和第 09 步。运行 python3 tools/semantic/test_sql.py 可检查执行计划和语义排序。
 
 改源码后先核对 cards.txt 和 page.in 中的行号。修改内置样例后用 --test 的 JSON 输出更新 study/ranks.json。运行 python3 study/build.py 刷新手册。页面包含源码，请只在组内共享。

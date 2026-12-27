@@ -3,7 +3,7 @@ import json, hashlib, re
 base = Path(__file__).resolve().parent
 root = base.parent
 paths = sorted((root/'src').rglob('*.cpp')) + sorted((root/'src').rglob('*.h'))
-paths += [root/p for p in ['Makefile','CMakeLists.txt','testcase.yml','README.md','study/practice.sql','tools/semantic/notes.sql','tools/semantic/vector.py','tools/semantic/setup.sh','study/space.py','tools/semantic/sample.txt','study/README.md']]
+paths += [root/p for p in ['Makefile','CMakeLists.txt','testcase.yml','README.md','study/practice.sql','tools/semantic/notes.sql','tools/semantic/vector.py','tools/semantic/score.py','tools/semantic/test_sql.py','tools/semantic/setup.sh','study/space.py','tools/semantic/sample.txt','study/README.md']]
 files = {p.relative_to(root).as_posix():p.read_text() for p in paths}
 names = {p.stem:p.relative_to(root).as_posix() for p in paths if p.suffix in ('.cpp','.py')}
 cards = []

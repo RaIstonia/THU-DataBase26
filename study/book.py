@@ -14,7 +14,7 @@ for l in (base/'lessons.txt').read_text().splitlines():
   body.append(f'<h2 id="c{n}"><small>第 {n:02} 讲</small>{t}</h2>')
  elif l.startswith('@'):
   f,a,b=l[1:].split();p=src[f];lines=p.read_text().splitlines()
-  code='\n'.join(f'<i>{j:3}</i> {e(lines[j-1])}' for j in range(int(a),int(b)+1))
+  code='\n'.join(f'<i>{j:3}</i> {e(lines[j-1])}'.rstrip() for j in range(int(a),int(b)+1))
   body.append(f'<details><summary>展开源码　{p.relative_to(root)}　L{a}–{b}</summary><pre>{code}</pre></details>')
  elif l.startswith('|'):
   if not body[-1].endswith('</table>'):body.append('<table></table>')
