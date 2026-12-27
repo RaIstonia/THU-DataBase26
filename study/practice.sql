@@ -1,0 +1,18 @@
+CREATE DATABASE school;
+USE school;
+CREATE TABLE student (id INT NOT NULL, name VARCHAR(30), age INT, PRIMARY KEY (id));
+INSERT INTO student VALUES (1,'Alice',20),(2,'Bob',21);
+SHOW TABLES;
+DESC student;
+ALTER TABLE student ADD INDEX ix_age (age);
+SHOW INDEXES;
+SELECT name FROM student WHERE age > 18 AND id = 1;
+ALTER TABLE student DROP INDEX ix_age;
+CREATE TABLE score (sid INT, grade INT, FOREIGN KEY (sid) REFERENCES student(id) ON UPDATE CASCADE ON DELETE CASCADE);
+INSERT INTO score VALUES (1,90),(1,85),(2,88);
+SELECT student.name,score.grade FROM student,score WHERE student.id = score.sid AND student.id = 1;
+SELECT sid,AVG(grade) FROM score GROUP BY sid;
+UPDATE student SET id = 3 WHERE id = 1;
+SELECT * FROM score;
+DELETE FROM student WHERE id = 3;
+SELECT * FROM score;

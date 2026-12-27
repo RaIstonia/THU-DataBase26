@@ -1,0 +1,1436 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>读懂 MyDB · 从两张表到数据库内核</title>
+<style>
+*{box-sizing:border-box}html{scroll-padding-top:18px}body{margin:auto;max-width:1180px;display:grid;grid-template-columns:250px minmax(0,1fr);color:#20373b;background:#fcfcf8;font:17px/1.95 system-ui,"PingFang SC",sans-serif}nav{position:sticky;top:0;max-height:100vh;overflow:auto;padding:42px 18px;font-size:14px}a{color:#116c60;text-decoration:none;display:block;padding:5px 8px;border-radius:6px}a:hover,a.active{background:#daf0e7}main{min-width:0;padding:42px 6% 120px}header{background:#113f42;color:white;padding:7%;border-radius:20px}header p{color:#d6ede6}h1,h2,h3{line-height:1.45}h1{font-size:clamp(34px,5vw,58px);margin:12px 0}h2{border-top:1px solid #cbded6;padding-top:30px;margin-top:65px;font-size:29px}small,summary{color:#157567}small{font:13px monospace;margin-right:10px}h2 small{display:block;margin-bottom:10px}h3{margin-top:34px;font-size:21px}pre{font:14px/1.8 Menlo,monospace;overflow:auto;padding:17px;color:#dff5ee;background:#173739;border-radius:10px}i{color:#82bcac;user-select:none}summary{cursor:pointer;overflow-wrap:anywhere;font-size:14px;padding:9px}details{border-bottom:1px solid #dfebe5}table{border-collapse:collapse;width:100%;font-size:15px}td,th{padding:10px;border-bottom:1px solid #dae4de;text-align:left;overflow-wrap:anywhere}th,aside,b{background:#e6f3ec}aside{margin:24px 0;padding:17px;border-left:4px solid #168375}.flow{display:flex;flex-wrap:wrap;gap:9px;align-items:center;font-size:15px}b{padding:6px 10px;border-radius:7px}b+b:before{content:'→ ';color:#118676}button{font:inherit;color:#10635c;background:white;border:1px solid #adcbc1;border-radius:8px;padding:6px 12px;cursor:pointer}button.on{background:#126c61;color:white}article{padding:18px;border:1px solid #badbd0;border-radius:12px;margin:22px 0}article p{margin-bottom:0}footer{margin-top:38px}nav strong{font-size:21px;padding-left:8px}
+@media(max-width:800px){body{display:block}nav{position:static;padding:16px;max-height:none}nav a{display:inline-block;font-size:12px}main{padding:12px 5% 70px}td,th{padding:6px}body{font-size:16px}}
+@media print{nav,button{display:none}body{display:block}h2{break-before:page}pre{white-space:pre-wrap;color:black}table,aside{break-inside:avoid}}
+</style><nav><strong>MyDB / 研读目录</strong><a href="#c1"><small>01</small> 从两张表开始</a><a href="#c2"><small>02</small> 从终端到执行器</a><a href="#c3"><small>03</small> 把 SQL 变成可以计算的条件</a><a href="#c4"><small>04</small> 表、约束与第一次写入</a><a href="#c5"><small>05</small> 在一页纸上放下 Alice</a><a href="#c6"><small>06</small> 从 RID 反推 B+ 树</a><a href="#c7"><small>07</small> 选择索引与回表</a><a href="#c8"><small>08</small> 从一张表走到两张表</a><a href="#c9"><small>09</small> 从一批行得到一个结果</a><a href="#c10"><small>10</small> 更新、删除与外键级联</a><a href="#c11"><small>11</small> 从现场结果回到源码</a><a href="#c12"><small>12</small> 把一次查询完整讲出来</a><a href="#top">↑ 回到开头</a></nav><main id="top"><header>数据库系统概论　 /　项目精读<h1>读懂 MyDB</h1><p>跟着 Alice 的一行数据，观察它怎样进入文件、被索引找到，最后和两条成绩拼成查询结果。</p>先读例子　·　再看源码　·　最后动手</header><h2 id="c1"><small>第 01 讲</small>从两张表开始</h2><p>先想象一张纸，左边写学生，右边写成绩。Alice 有两门成绩，Bob 有一门。要查 Alice 的成绩，可以先在学生表找出她的学号 1，再从成绩表找出学号为 1 的两行。这两个动作正好解释了为什么后面需要两种索引，以及连接时为什么会有两层循环。</p><table><tr><th>student.id</th><th>name</th><th>age</th></tr><tr><td>1</td><td>Alice</td><td>20</td></tr><tr><td>2</td><td>Bob</td><td>21</td></tr><tr><td>score.sid</td><td>grade</td></tr><tr><td>1</td><td>90</td></tr><tr><td>1</td><td>85</td></tr><tr><td>2</td><td>88</td></tr></table><p>每一行描述一个对象或一次事件。列名说明这个位置的含义，列类型约束能放什么值。student.id 是主键，每个值只能标识一个学生。score.sid 是外键，指向已经存在的学生。一个学生能有多条成绩，因而这列允许重复。两张表之间的联系靠值相等建立，磁盘上不要求它们挨着。</p><h3>搭一份能重复使用的练习数据</h3><p>只阅读也能走完整本书。想跟着敲时，在共享包解压后的 MyDB 目录打开终端。第一行把多个源文件编译成同一个程序。第二行向系统申请空目录。第三行指定所有练习数据写入这个目录。把这个终端保留到最后，后续会用到变量 D。</p><pre>c++ -std=c++17 -O2 -Isrc src/main.cpp src/*/*.cpp -o mydb
+D=$(mktemp -d)
+./mydb --data_dir &quot;$D&quot;</pre><p>看到 mydb&gt; 后，下面才是要输入的 SQL。CREATE DATABASE 建一个库，USE 选定当前库。括号内依次声明列和约束。最后一条给年龄建立普通索引，后面专门用它和主键比较。</p><pre>CREATE DATABASE school;
+USE school;
+CREATE TABLE student (id INT NOT NULL, name VARCHAR(30), age INT, PRIMARY KEY (id));
+CREATE TABLE score (sid INT, grade INT, FOREIGN KEY (sid) REFERENCES student(id) ON UPDATE CASCADE ON DELETE CASCADE);
+INSERT INTO student VALUES (1,&#x27;Alice&#x27;,20),(2,&#x27;Bob&#x27;,21);
+INSERT INTO score VALUES (1,90),(1,85),(2,88);
+ALTER TABLE student ADD INDEX ix_age (age);
+SHOW INDEXES;</pre><pre>SELECT name FROM student WHERE age &gt; 18 AND id = 1;</pre><p>先按人的顺序读。FROM 决定去 student 找行，WHERE 要求两个条件同时成立，SELECT 指定只展示 name。Bob 的年龄也大于 18，但学号不符，所以结果只有 Alice。后文所有查找策略都要保持这个结果。</p><aside>阅读次序　第一遍读 1–3 讲，先弄懂每层收到什么。第二遍读 4–6 讲，在纸上画一页和一棵树。第三遍读 7–9 讲，跟踪查询。最后读 10–12 讲，再去练习室。文中其余 INSERT 多为拆解第一讲的动作，不要重复插入。</aside><h2 id="c2"><small>第 02 讲</small>从终端到执行器</h2><h3>先只看三行代码</h3><p>打开下方源码，找到 Parser parser(line)、Statement s 和 executor.execute(s)。即使不知道数据库怎么实现，也可以从类型读出分工。line 是输入字符串，s 是程序能直接访问字段的语句对象，execute 的返回值交给打印函数。原始 SQL 在这里完成了从文字到动作的转换。</p><details><summary>展开源码　src/main.cpp　L140–159</summary><pre><i>140</i>     if (batch) {
+<i>141</i>         // 一行一条语句
+<i>142</i>         string line;
+<i>143</i>         while (getline(cin, line)) {
+<i>144</i>             line = trim(line);
+<i>145</i>             if (line == &quot;&quot; || line.substr(0, 2) == &quot;--&quot;) {
+<i>146</i>                 continue;
+<i>147</i>             }
+<i>148</i>             if (toLower(line) == &quot;exit&quot; || toLower(line) == &quot;exit;&quot;) {
+<i>149</i>                 break;
+<i>150</i>             }
+<i>151</i>             try {
+<i>152</i>                 Parser parser(line);
+<i>153</i>                 Statement s = parser.parse();
+<i>154</i>                 printBatch(executor.execute(s));
+<i>155</i>             } catch (const exception&amp; e) {
+<i>156</i>                 cout &lt;&lt; &quot;!ERROR\n&quot; &lt;&lt; e.what() &lt;&lt; &quot;\n@&quot; &lt;&lt; endl;
+<i>157</i>             }
+<i>158</i>         }
+<i>159</i>         return 0;</pre></details><p>批处理用 -b 启动，每行处理一条语句。遇到异常时 catch 输出 !ERROR、原因和分隔符 @，循环仍能继续。交互模式允许把语句分几行写，以分号结束。两种方式共用解析和执行代码，所以调试时可以把同一条语句复制到终端里。</p><h3>先建立一张文件地图</h3><table><tr><th>目录</th><th>关心的问题</th><th>这一层交出的东西</th></tr><tr><td>main.cpp</td><td>从哪里读，如何显示</td><td>一条文本和一次输出</td></tr><tr><td>parser</td><td>这句话写了什么</td><td>Statement 与 SelectStmt</td></tr><tr><td>query</td><td>要做哪些检查，如何找行</td><td>QueryResult 或待修改的 RID</td></tr><tr><td>system</td><td>有哪些表，一张表有哪些索引</td><td>Table 对象、行和索引操作</td></tr><tr><td>record</td><td>变长字节放在哪里</td><td>RID 或一段字节</td></tr><tr><td>index</td><td>一个键对应哪些行</td><td>一组 RID</td></tr><tr><td>fs</td><td>读写文件的哪一段</td><td>固定大小的页</td></tr><tr><td>common</td><td>一个值怎样表示和比较</td><td>Value、类型和通用转换</td></tr></table><p>这里有两条并列的磁盘路径。查索引时 Table 调 BPlusTree 得到位置，再调用 RecordFile 取行。全表扫描可以直接走记录路径。两者最后都调用 PageFile，只是打开的文件不同。common 被多处引用，不能把它当作最后执行的一步。</p><div class="flow"><b>输入文本</b><b>Parser</b><b>Executor</b><b>Catalog 找表</b><b>Table</b></div><div class="flow"><b>Table</b><b>BPlusTree</b><b>索引文件的页</b><b>RID</b></div><div class="flow"><b>Table</b><b>RecordFile</b><b>数据文件的页</b><b>Row</b></div><h3>为什么 USE 的效果能保留</h3><details><summary>展开源码　src/main.cpp　L106–116</summary><pre><i>106</i>         }
+<i>107</i>     }
+<i>108</i> 
+<i>109</i>     Catalog catalog(dataDir);
+<i>110</i>     Executor executor(catalog);
+<i>111</i> 
+<i>112</i>     if (init) {
+<i>113</i>         catalog.initAll();
+<i>114</i>         return 0;
+<i>115</i>     }
+<i>116</i> </pre></details><p>Catalog 和 Executor 在输入循环之前构造。Executor 保存 Catalog 的引用，后续每条 SQL 看到同一份当前库信息。Parser 每次用新文本构造，上一句已经读到第几个词对下一句没有意义。一次 SELECT 的中间状态则更短，只在 runSelect 内使用。</p><details><summary>展开源码　src/query/executor.h　L14–32</summary><pre><i> 14</i> //
+<i> 15</i> // executor.cpp  —— 分发语句；INSERT / DELETE / UPDATE / LOAD 和约束检查
+<i> 16</i> // select.cpp    —— SELECT（也帮 DELETE / UPDATE 找出要改哪些行）
+<i> 17</i> class Executor {
+<i> 18</i> public:
+<i> 19</i>     Executor(Catalog&amp; c);
+<i> 20</i> 
+<i> 21</i>     QueryResult execute(Statement&amp; s);
+<i> 22</i>     QueryResult loadFile(const std::string&amp; file, const std::string&amp; table);
+<i> 23</i> 
+<i> 24</i> private:
+<i> 25</i>     Catalog&amp; catalog;
+<i> 26</i> 
+<i> 27</i>     // ---- executor.cpp ----
+<i> 28</i>     QueryResult insertRows(Statement&amp; s);
+<i> 29</i>     QueryResult deleteRows(Statement&amp; s);
+<i> 30</i>     QueryResult updateRows(Statement&amp; s);
+<i> 31</i> 
+<i> 32</i>     void checkRow(Table* t, const Row&amp; row, RID* self);</pre></details><p>读 C++ 时先找形参。Table* t 指向已经打开的表，const Row&amp; row 表示借用这行来读，vector&lt;RID&gt;&amp; rids 则允许函数把一批位置写回调用者。理解这些符号后，就能区分一个函数的返回值和它还改动了哪些对象。</p><aside>跟读一次　把手指放在 execute 上。建表将走向 Catalog，插入走 insertRows，查询走 runSelect。第一次只看分发，不要跳进每种语句的内部。</aside><details><summary>展开源码　src/query/executor.cpp　L12–48</summary><pre><i> 12</i> QueryResult Executor::execute(Statement&amp; s)
+<i> 13</i> {
+<i> 14</i>     QueryResult empty;
+<i> 15</i>     switch (s.type) {
+<i> 16</i>     case ST_CREATE_DB:
+<i> 17</i>         catalog.createDatabase(s.name);
+<i> 18</i>         break;
+<i> 19</i>     case ST_DROP_DB:
+<i> 20</i>         catalog.dropDatabase(s.name);
+<i> 21</i>         break;
+<i> 22</i>     case ST_SHOW_DBS:
+<i> 23</i>         return catalog.showDatabases();
+<i> 24</i>     case ST_USE_DB:
+<i> 25</i>         catalog.useDatabase(s.name);
+<i> 26</i>         break;
+<i> 27</i>     case ST_SHOW_TABLES:
+<i> 28</i>         return catalog.showTables();
+<i> 29</i>     case ST_SHOW_INDEXES:
+<i> 30</i>         return catalog.showIndexes();
+<i> 31</i> 
+<i> 32</i>     case ST_CREATE_TABLE:
+<i> 33</i>         catalog.createTable(s.create, s.uniques);
+<i> 34</i>         break;
+<i> 35</i>     case ST_DROP_TABLE:
+<i> 36</i>         catalog.dropTable(s.name);
+<i> 37</i>         break;
+<i> 38</i>     case ST_DESC:
+<i> 39</i>         return catalog.describe(s.name);
+<i> 40</i> 
+<i> 41</i>     case ST_ADD_INDEX:
+<i> 42</i>         catalog.addIndex(s.name, s.indexName, s.columns);
+<i> 43</i>         break;
+<i> 44</i>     case ST_DROP_INDEX:
+<i> 45</i>         catalog.dropIndex(s.name, s.indexName);
+<i> 46</i>         break;
+<i> 47</i>     case ST_ADD_PRIMARY:
+<i> 48</i>         catalog.addPrimaryKey(s.name, s.indexName, s.columns);</pre></details><h2 id="c3"><small>第 03 讲</small>把 SQL 变成可以计算的条件</h2><h3>第一步，切词</h3><p>项目使用手写解析器。splitTokens 从左向右识别字、数字、引号包住的字符串和符号。下面省略结尾标记，展示同一条语句的主要词。此时 SELECT、name 和 student 都可以归到 WORD，含义由它们所在的位置决定。</p><pre>SELECT   name   FROM   student   WHERE   age   &gt;   18   AND   id   =   1   ;
+ 词       词      词       词       词      词    符号 数字   词    词  符号 数字 符号</pre><details><summary>展开源码　src/parser/parser.cpp　L11–46</summary><pre><i> 11</i> vector&lt;Token&gt; splitTokens(const string&amp; s)
+<i> 12</i> {
+<i> 13</i>     vector&lt;Token&gt; tokens;
+<i> 14</i>     int i = 0;
+<i> 15</i>     int n = s.size();
+<i> 16</i>     while (i &lt; n) {
+<i> 17</i>         char c = s[i];
+<i> 18</i>         if (isspace((unsigned char)c)) {
+<i> 19</i>             i++;
+<i> 20</i>             continue;
+<i> 21</i>         }
+<i> 22</i>         // -- 后面是注释
+<i> 23</i>         if (c == &#x27;-&#x27; &amp;&amp; i + 1 &lt; n &amp;&amp; s[i + 1] == &#x27;-&#x27;) {
+<i> 24</i>             break;
+<i> 25</i>         }
+<i> 26</i> 
+<i> 27</i>         Token tk;
+<i> 28</i>         if (c == &#x27;\&#x27;&#x27; || c == &#x27;&quot;&#x27;) {
+<i> 29</i>             // 字符串
+<i> 30</i>             char quote = c;
+<i> 31</i>             i++;
+<i> 32</i>             string text;
+<i> 33</i>             while (i &lt; n &amp;&amp; s[i] != quote) {
+<i> 34</i>                 if (s[i] == &#x27;\\&#x27; &amp;&amp; i + 1 &lt; n) {
+<i> 35</i>                     i++;
+<i> 36</i>                 }
+<i> 37</i>                 text += s[i];
+<i> 38</i>                 i++;
+<i> 39</i>             }
+<i> 40</i>             i++;   // 跳过右引号
+<i> 41</i>             tk.type = TK_STRING;
+<i> 42</i>             tk.text = text;
+<i> 43</i>         }
+<i> 44</i>         else if (isalpha((unsigned char)c) || c == &#x27;_&#x27;) {
+<i> 45</i>             int j = i;
+<i> 46</i>             while (j &lt; n &amp;&amp; (isalnum((unsigned char)s[j]) || s[j] == &#x27;_&#x27; || s[j] == &#x27;$&#x27;)) {</pre></details><p>考虑 WHERE name = &#x27;Alice Lee&#x27;。引号内的空格属于姓名，如果简单按空格切分就会把一个常量拆成两份。分词器在这里承担了保护字符串边界的工作。</p><h3>第二步，按语法装入对象</h3><p>parse 根据开头决定解析哪类语句。parseSelect 读选择项和 FROM 列表，遇到 WHERE 就进一步读条件。小函数各自消费自己负责的一段输入，遇到子查询时可以再次进入 parseSelect，这就是这里的递归下降。这个实现的多个 WHERE 条件用 AND 连接，不能随意把示例换成复杂 OR 表达式。</p><details><summary>展开源码　src/parser/parser.cpp　L461–496</summary><pre><i>461</i> SelectStmt* Parser::parseSelect()
+<i>462</i> {
+<i>463</i>     expectWord(&quot;SELECT&quot;);
+<i>464</i>     SelectStmt* q = new SelectStmt();
+<i>465</i> 
+<i>466</i>     // 选择的列
+<i>467</i>     if (acceptSymbol(&quot;*&quot;)) {
+<i>468</i>         SelectItem item;
+<i>469</i>         item.star = true;
+<i>470</i>         q-&gt;items.push_back(item);
+<i>471</i>     } else {
+<i>472</i>         do {
+<i>473</i>             SelectItem item;
+<i>474</i>             string w = toUpper(peek().text);
+<i>475</i>             bool isAgg = (w == &quot;COUNT&quot; || w == &quot;SUM&quot; || w == &quot;AVG&quot; || w == &quot;MIN&quot; || w == &quot;MAX&quot;);
+<i>476</i>             if (peek().type == TK_WORD &amp;&amp; isAgg &amp;&amp; tokens[pos + 1].text == &quot;(&quot;) {
+<i>477</i>                 item.aggregate = true;
+<i>478</i>                 item.func = w;
+<i>479</i>                 pos++;
+<i>480</i>                 expectSymbol(&quot;(&quot;);
+<i>481</i>                 if (acceptSymbol(&quot;*&quot;)) {
+<i>482</i>                     item.countStar = true;
+<i>483</i>                     item.title = w + &quot;(*)&quot;;
+<i>484</i>                 } else {
+<i>485</i>                     item.col = column();
+<i>486</i>                     if (item.col.table == &quot;&quot;) {
+<i>487</i>                         item.title = w + &quot;(&quot; + item.col.name + &quot;)&quot;;
+<i>488</i>                     } else {
+<i>489</i>                         item.title = w + &quot;(&quot; + item.col.table + &quot;.&quot; + item.col.name + &quot;)&quot;;
+<i>490</i>                     }
+<i>491</i>                 }
+<i>492</i>                 expectSymbol(&quot;)&quot;);
+<i>493</i>             } else {
+<i>494</i>                 item.col = column();
+<i>495</i>                 if (item.col.table == &quot;&quot;) {
+<i>496</i>                     item.title = item.col.name;</pre></details><table><tr><th>字段</th><th>例子中的内容</th><th>执行时要解决的事</th></tr><tr><td>items</td><td>name</td><td>最终复制哪一列</td></tr><tr><td>tables</td><td>student</td><td>找出对应 Table</td></tr><tr><td>where[0]</td><td>age、OP_GT、18</td><td>判断是否满足年龄限制</td></tr><tr><td>where[1]</td><td>id、OP_EQ、1</td><td>尝试寻找索引并验证学号</td></tr></table><p>Condition 用 rightIsColumn 区分右侧的列和值。id = 1 可以立即得到常量 1。student.id = score.sid 右侧还需要另一张表的当前行，这个区别将决定第八讲何时能够评价条件。</p><details><summary>展开源码　src/parser/parser.h　L21–51</summary><pre><i> 21</i> 
+<i> 22</i> struct ColumnRef {
+<i> 23</i>     std::string table;   // 可以不写表名
+<i> 24</i>     std::string name;
+<i> 25</i>     // 绑定以后填：是 FROM 里第几张表的第几列
+<i> 26</i>     int t = -1;
+<i> 27</i>     int c = -1;
+<i> 28</i> };
+<i> 29</i> 
+<i> 30</i> struct SelectStmt;
+<i> 31</i> 
+<i> 32</i> enum CondOp {
+<i> 33</i>     OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+<i> 34</i>     OP_LIKE,
+<i> 35</i>     OP_IS_NULL, OP_NOT_NULL,
+<i> 36</i>     OP_IN_LIST,      // a IN (1, 2, 3)
+<i> 37</i>     OP_IN_SELECT,    // a IN (SELECT ...)
+<i> 38</i>     OP_CMP_SELECT    // a = (SELECT ...)，比较符存在 subOp 里
+<i> 39</i> };
+<i> 40</i> 
+<i> 41</i> // WHERE 里的一个条件（条件之间都是 AND）
+<i> 42</i> struct Condition {
+<i> 43</i>     ColumnRef left;
+<i> 44</i>     CondOp op = OP_EQ;
+<i> 45</i>     bool rightIsColumn = false;
+<i> 46</i>     ColumnRef rightCol;
+<i> 47</i>     Value rightValue;
+<i> 48</i>     std::vector&lt;Value&gt; list;
+<i> 49</i>     SelectStmt* sub = nullptr;
+<i> 50</i>     CondOp subOp = OP_EQ;
+<i> 51</i> };</pre></details><h3>第三步，给列名找到实际位置</h3><p>假设有人写 SELECT height FROM student。单看语句结构完全合理，只有查询表定义才能发现没有 height。bindSelect 先按 FROM 取表，再把查询列、分组列、排序列、条件列交给绑定逻辑。bindColumn 查找匹配的列，未找到时报错，省略表名而命中多张表时也会报歧义。</p><details><summary>展开源码　src/query/select.cpp　L53–81</summary><pre><i> 53</i> static void bindColumn(SelectState&amp; st, ColumnRef&amp; col)
+<i> 54</i> {
+<i> 55</i>     if (col.table != &quot;&quot;) {
+<i> 56</i>         for (int t = 0; t &lt; (int)st.tables.size(); t++) {
+<i> 57</i>             if (sameName(st.tables[t]-&gt;meta.name, col.table)) {
+<i> 58</i>                 int c = st.tables[t]-&gt;meta.findColumn(col.name);
+<i> 59</i>                 if (c == -1) {
+<i> 60</i>                     throw runtime_error(&quot;Unknown column &#x27;&quot; + col.table + &quot;.&quot; + col.name + &quot;&#x27;&quot;);
+<i> 61</i>                 }
+<i> 62</i>                 col.t = t;
+<i> 63</i>                 col.c = c;
+<i> 64</i>                 return;
+<i> 65</i>             }
+<i> 66</i>         }
+<i> 67</i>         throw runtime_error(&quot;Table &#x27;&quot; + col.table + &quot;&#x27; is not in FROM&quot;);
+<i> 68</i>     }
+<i> 69</i> 
+<i> 70</i>     // 没写表名：在所有表里找，必须正好找到一个
+<i> 71</i>     int found = 0;
+<i> 72</i>     for (int t = 0; t &lt; (int)st.tables.size(); t++) {
+<i> 73</i>         int c = st.tables[t]-&gt;meta.findColumn(col.name);
+<i> 74</i>         if (c != -1) {
+<i> 75</i>             found++;
+<i> 76</i>             col.t = t;
+<i> 77</i>             col.c = c;
+<i> 78</i>         }
+<i> 79</i>     }
+<i> 80</i>     if (found == 0) {
+<i> 81</i>         throw runtime_error(&quot;Unknown column &#x27;&quot; + col.name + &quot;&#x27;&quot;);</pre></details><details><summary>展开源码　src/query/select.cpp　L104–136</summary><pre><i>104</i> void Executor::bindSelect(SelectState&amp; st)
+<i>105</i> {
+<i>106</i>     SelectStmt&amp; q = *st.q;
+<i>107</i>     for (const string&amp; name : q.tables) {
+<i>108</i>         Table* t = catalog.getTable(name);
+<i>109</i>         for (Table* other : st.tables) {
+<i>110</i>             if (other == t) {
+<i>111</i>                 throw runtime_error(&quot;Not unique table: &#x27;&quot; + name + &quot;&#x27;&quot;);
+<i>112</i>             }
+<i>113</i>         }
+<i>114</i>         st.tables.push_back(t);
+<i>115</i>     }
+<i>116</i> 
+<i>117</i>     for (SelectItem&amp; item : q.items) {
+<i>118</i>         if (item.aggregate) {
+<i>119</i>             st.isAgg = true;
+<i>120</i>         }
+<i>121</i>         if (!item.star &amp;&amp; !item.countStar) {
+<i>122</i>             bindColumn(st, item.col);
+<i>123</i>         }
+<i>124</i>     }
+<i>125</i>     for (ColumnRef&amp; col : q.groupBy) {
+<i>126</i>         bindColumn(st, col);
+<i>127</i>         st.isAgg = true;
+<i>128</i>     }
+<i>129</i>     for (OrderItem&amp; o : q.orderBy) {
+<i>130</i>         bindColumn(st, o.col);
+<i>131</i>     }
+<i>132</i> 
+<i>133</i>     for (Condition&amp; c : q.where) {
+<i>134</i>         bindColumn(st, c.left);
+<i>135</i>         const Column&amp; leftCol = st.tables[c.left.t]-&gt;meta.columns[c.left.c];
+<i>136</i> </pre></details><p>表号 t 和列号 c 从 0 开始。当前查询只有 student，因此 name 变成 (0,1)，age 变成 (0,2)，id 变成 (0,0)。当 st.rows[0] 放入 Alice 这一行时，取姓名等价于读 st.rows[0][1]。列号在这次查询中不变，变化的是当前行。</p><aside>可复现实验　依次运行下面三句。第一句缺少选择项，第二句无法绑定列，第三句可以执行但找不到行。把错误和空结果区分开，会比记住报错英文更有用。</aside><pre>SELECT FROM student;
+SELECT height FROM student;
+SELECT name FROM student WHERE id = 9;</pre><h2 id="c4"><small>第 04 讲</small>表、约束与第一次写入</h2><h3>建表时实际保留了什么</h3><p>表里一行数据都没有时，也必须能回答 DESC student。原因是表结构与行内容分开保存。TableMeta 记下列的顺序、类型、长度、非空和默认值等信息。Catalog::createTable 还会根据主外键生成相应索引的定义。普通年龄索引是后来显式添加的。</p><details><summary>展开源码　src/system/catalog.cpp　L222–256</summary><pre><i>222</i>             if (c == -1) {
+<i>223</i>                 throw runtime_error(&quot;Unknown column &#x27;&quot; + meta.primaryKey[i] + &quot;&#x27; in primary key&quot;);
+<i>224</i>             }
+<i>225</i>             if (meta.columns[c].type != TYPE_INT) {
+<i>226</i>                 throw runtime_error(&quot;Primary key column &#x27;&quot; + meta.primaryKey[i] + &quot;&#x27; must be INT&quot;);
+<i>227</i>             }
+<i>228</i>             meta.columns[c].notNull = true;
+<i>229</i>         }
+<i>230</i>         IndexMeta idx;
+<i>231</i>         idx.name = &quot;PRIMARY&quot;;
+<i>232</i>         idx.columns = meta.primaryKey;
+<i>233</i>         idx.kind = INDEX_PRIMARY;
+<i>234</i>         meta.indexes.push_back(idx);
+<i>235</i>     }
+<i>236</i> 
+<i>237</i>     // 外键：检查引用的表，并在外键列上建索引（删父表的行时要用它找子表的行）
+<i>238</i>     for (int i = 0; i &lt; (int)meta.foreignKeys.size(); i++) {
+<i>239</i>         ForeignKey&amp; fk = meta.foreignKeys[i];
+<i>240</i>         if (fk.name == &quot;&quot;) {
+<i>241</i>             fk.name = newName(meta, &quot;fk_&quot;);
+<i>242</i>         }
+<i>243</i>         if (sameName(fk.refTable, meta.name)) {
+<i>244</i>             checkForeignKey(meta, fk, meta);   // 引用自己
+<i>245</i>         } else {
+<i>246</i>             checkForeignKey(meta, fk, getTable(fk.refTable)-&gt;meta);
+<i>247</i>         }
+<i>248</i> 
+<i>249</i>         IndexMeta idx;
+<i>250</i>         idx.name = fk.name;
+<i>251</i>         idx.columns = fk.columns;
+<i>252</i>         idx.kind = INDEX_FOREIGN;
+<i>253</i>         meta.indexes.push_back(idx);
+<i>254</i>     }
+<i>255</i> 
+<i>256</i>     for (int i = 0; i &lt; (int)uniques.size(); i++) {</pre></details><details><summary>展开源码　src/system/meta.cpp　L107–125</summary><pre><i>107</i> void saveMeta(const string&amp; path, const TableMeta&amp; m)
+<i>108</i> {
+<i>109</i>     ofstream out(path, ios::trunc);
+<i>110</i>     if (!out) {
+<i>111</i>         throw runtime_error(&quot;cannot write &quot; + path);
+<i>112</i>     }
+<i>113</i> 
+<i>114</i>     out &lt;&lt; m.name &lt;&lt; &quot;\n&quot;;
+<i>115</i> 
+<i>116</i>     out &lt;&lt; m.columns.size() &lt;&lt; &quot;\n&quot;;
+<i>117</i>     for (int i = 0; i &lt; (int)m.columns.size(); i++) {
+<i>118</i>         const Column&amp; c = m.columns[i];
+<i>119</i>         out &lt;&lt; c.name &lt;&lt; &quot;\n&quot;;
+<i>120</i>         out &lt;&lt; c.type &lt;&lt; &quot; &quot; &lt;&lt; c.size &lt;&lt; &quot; &quot; &lt;&lt; c.notNull &lt;&lt; &quot; &quot; &lt;&lt; c.hasDefault &lt;&lt; &quot;\n&quot;;
+<i>121</i>         if (c.hasDefault) {
+<i>122</i>             // 默认值：先写是不是 NULL，再写值本身
+<i>123</i>             const Value&amp; v = c.defaultValue;
+<i>124</i>             out &lt;&lt; v.isNull &lt;&lt; &quot;\n&quot;;
+<i>125</i>             if (v.type == TYPE_INT) {</pre></details><table><tr><th>文件</th><th>例子</th><th>为什么需要</th></tr><tr><td>.meta</td><td>id 是整数，name 排第二</td><td>决定如何解释记录中的字节</td></tr><tr><td>.dat</td><td>Alice 和 Bob 两条记录</td><td>保存完整的行</td></tr><tr><td>.idx</td><td>键 1 指向某页某槽</td><td>按值缩小查找范围</td></tr></table><p>USE 使 Catalog 打开目标库已有的表。表对象把元数据、记录文件和索引树组合在一起。重新启动程序后，在相同数据目录中执行 USE school 就可以重新打开它们。对象会重建，文件仍然存在。</p><details><summary>展开源码　src/system/catalog.cpp　L91–113</summary><pre><i> 91</i> void Catalog::useDatabase(const string&amp; name)
+<i> 92</i> {
+<i> 93</i>     string real = findDatabase(name);
+<i> 94</i>     if (real == &quot;&quot;) {
+<i> 95</i>         throw runtime_error(&quot;Unknown database &#x27;&quot; + name + &quot;&#x27;&quot;);
+<i> 96</i>     }
+<i> 97</i>     closeAllTables();
+<i> 98</i>     db = real;
+<i> 99</i>     openAllTables();
+<i>100</i> }
+<i>101</i> 
+<i>102</i> string Catalog::currentDatabase()
+<i>103</i> {
+<i>104</i>     return db;
+<i>105</i> }
+<i>106</i> 
+<i>107</i> QueryResult Catalog::showDatabases()
+<i>108</i> {
+<i>109</i>     vector&lt;string&gt; names;
+<i>110</i>     for (auto&amp; entry : fs::directory_iterator(root)) {
+<i>111</i>         if (entry.is_directory()) {
+<i>112</i>             names.push_back(entry.path().filename().string());
+<i>113</i>         }</pre></details><h3>跟踪第一次插入</h3><p>回到第一讲插入 Alice 的时刻。insertRows 拿到的是语句中的值，先按目标列检查并转换，再由 checkRow 验证跨行关系。主键检查的逻辑很直接，用待写学号去已有索引查，若已属于其他记录就拒绝。插入时没有“自己”，更新时要排除正在修改的那一行。</p><details><summary>展开源码　src/query/executor.cpp　L169–188</summary><pre><i>169</i> QueryResult Executor::insertRows(Statement&amp; s)
+<i>170</i> {
+<i>171</i>     Table* t = catalog.getTable(s.name);
+<i>172</i>     long long count = 0;
+<i>173</i>     for (Row row : s.values) {
+<i>174</i>         if (row.size() != t-&gt;meta.columns.size()) {
+<i>175</i>             throw runtime_error(&quot;Column count doesn&#x27;t match value count&quot;);
+<i>176</i>         }
+<i>177</i>         for (int i = 0; i &lt; (int)row.size(); i++) {
+<i>178</i>             castValue(t-&gt;meta.columns[i], row[i]);
+<i>179</i>         }
+<i>180</i>         checkRow(t, row, nullptr);
+<i>181</i>         t-&gt;insertRow(row);
+<i>182</i>         count++;
+<i>183</i>     }
+<i>184</i>     return affectedRows(count);
+<i>185</i> }
+<i>186</i> 
+<i>187</i> // ======================= DELETE =======================
+<i>188</i> </pre></details><details><summary>展开源码　src/query/executor.cpp　L97–134</summary><pre><i> 97</i> void Executor::checkRow(Table* t, const Row&amp; row, RID* self)
+<i> 98</i> {
+<i> 99</i>     for (int i = 0; i &lt; (int)t-&gt;meta.indexes.size(); i++) {
+<i>100</i>         IndexKind kind = t-&gt;meta.indexes[i].kind;
+<i>101</i>         if (kind != INDEX_PRIMARY &amp;&amp; kind != INDEX_UNIQUE) {
+<i>102</i>             continue;
+<i>103</i>         }
+<i>104</i>         Key key;
+<i>105</i>         if (!t-&gt;makeKey(i, row, key)) {
+<i>106</i>             continue;
+<i>107</i>         }
+<i>108</i>         vector&lt;RID&gt; found = t-&gt;lookup(i, key);
+<i>109</i>         for (RID r : found) {
+<i>110</i>             if (self == nullptr || !sameRID(r, *self)) {
+<i>111</i>                 throw runtime_error(&quot;Duplicate entry &quot; + keyText(key) + &quot; in table &#x27;&quot; + t-&gt;meta.name + &quot;&#x27;&quot;);
+<i>112</i>             }
+<i>113</i>         }
+<i>114</i>     }
+<i>115</i> 
+<i>116</i>     for (const ForeignKey&amp; fk : t-&gt;meta.foreignKeys) {
+<i>117</i>         Key key;
+<i>118</i>         key.n = fk.columns.size();
+<i>119</i>         bool hasNull = false;
+<i>120</i>         for (int j = 0; j &lt; key.n; j++) {
+<i>121</i>             const Value&amp; v = row[t-&gt;meta.findColumn(fk.columns[j])];
+<i>122</i>             if (v.isNull) {
+<i>123</i>                 hasNull = true;
+<i>124</i>             }
+<i>125</i>             key.v[j] = v.i;
+<i>126</i>         }
+<i>127</i>         if (hasNull) {
+<i>128</i>             continue;   // 外键列是 NULL 就不检查
+<i>129</i>         }
+<i>130</i> 
+<i>131</i>         Table* parent = catalog.getTable(fk.refTable);
+<i>132</i>         if (parent-&gt;lookup(parent-&gt;primaryIndex(), key).empty()) {
+<i>133</i>             throw runtime_error(&quot;Cannot add or update a child row: a foreign key constraint fails (&quot;
+<i>134</i>                                 + fk.name + &quot; &quot; + keyText(key) + &quot;)&quot;);</pre></details><p>现在换成插入成绩 (1,90)。检查的方向反过来了。学生表中必须存在学号 1，因而沿外键定义找到父表，再查父表主键索引。两次插入 (1,90) 和 (1,85) 都引用同一个学生，外键本身没有要求成绩表的 sid 唯一。</p><h3>先得到地址，再登记索引</h3><details><summary>展开源码　src/system/table.cpp　L132–142</summary><pre><i>132</i> RID Table::insertRow(const Row&amp; row)
+<i>133</i> {
+<i>134</i>     RID rid = data-&gt;insert(encodeRow(row));
+<i>135</i>     for (int i = 0; i &lt; (int)trees.size(); i++) {
+<i>136</i>         Key key;
+<i>137</i>         if (makeKey(i, row, key)) {
+<i>138</i>             trees[i]-&gt;insert(key, rid);
+<i>139</i>         }
+<i>140</i>     }
+<i>141</i>     return rid;
+<i>142</i> }</pre></details><p>先看第一句嵌套调用。encodeRow 把列值打包成字节，data-&gt;insert 找到可以容纳它们的位置，返回 RID。后面的循环按每个索引的列定义取键，把键和刚得到的位置一起插入树。第一讲建立年龄索引发生在插入之后，建索引时还要为表里已存在的行补齐索引项。</p><div class="flow"><b>Row</b><b>编码为字节</b><b>RecordFile 写入</b><b>取得 RID</b><b>写入各棵索引树</b></div><aside>对照实验　分别尝试重复学号和不存在的父键。再查一次两张表，应仍然是 2 行和 3 行。这个实验只能说明这两个单行输入被检查拦下，不能证明任意多行语句都有事务回滚。</aside><pre>INSERT INTO student VALUES (1,&#x27;Carol&#x27;,19);
+INSERT INTO score VALUES (9,70);
+SELECT * FROM student;
+SELECT * FROM score;</pre><h2 id="c5"><small>第 05 讲</small>在一页纸上放下 Alice</h2><h3>第一层地址，文件里的页</h3><p>PageFile 以 8192 字节为单位访问文件。页号为 0 时从文件开头读，页号为 3 时跳过 3 × 8192 = 24576 字节再读一页。读操作要满足 0 ≤ id &lt; pages。写操作允许 id 等于 pages，刚好表示追加。文件流对象可以重复定位和使用，项目没有维护一组由 LRU 负责淘汰的页框。</p><details><summary>展开源码　src/fs/page_file.cpp　L39–66</summary><pre><i> 39</i> void PageFile::readPage(int id, char* buf)
+<i> 40</i> {
+<i> 41</i>     if (id &lt; 0 || id &gt;= pages) {
+<i> 42</i>         throw runtime_error(&quot;read page out of range: &quot; + path);
+<i> 43</i>     }
+<i> 44</i>     file.clear();
+<i> 45</i>     file.seekg((long long)id * PAGE_SIZE);
+<i> 46</i>     file.read(buf, PAGE_SIZE);
+<i> 47</i>     if (!file) {
+<i> 48</i>         throw runtime_error(&quot;read page failed: &quot; + path);
+<i> 49</i>     }
+<i> 50</i> }
+<i> 51</i> 
+<i> 52</i> void PageFile::writePage(int id, const char* buf)
+<i> 53</i> {
+<i> 54</i>     if (id &lt; 0 || id &gt; pages) {
+<i> 55</i>         throw runtime_error(&quot;write page out of range: &quot; + path);
+<i> 56</i>     }
+<i> 57</i>     file.clear();
+<i> 58</i>     file.seekp((long long)id * PAGE_SIZE);
+<i> 59</i>     file.write(buf, PAGE_SIZE);
+<i> 60</i>     if (!file) {
+<i> 61</i>         throw runtime_error(&quot;write page failed: &quot; + path);
+<i> 62</i>     }
+<i> 63</i>     if (id == pages) {
+<i> 64</i>         pages++;
+<i> 65</i>     }
+<i> 66</i> }</pre></details><h3>第二层地址，页里的槽</h3><p>如果所有记录都恰好是 32 字节，可以直接算第 i 条的起点。现在姓名长度不同，前一条占多少空间会影响下一条的位置。解决办法是在页首维护一个小目录，每个槽放两个 2 字节数字，分别记录起点和长度。RID 由页号和槽号组成，同一个 RID 必须结合所属的表才有意义。</p><details><summary>展开源码　src/record/record_file.cpp　L8–41</summary><pre><i>  8</i> // 页头里各个字段的位置
+<i>  9</i> const int SLOT_COUNT_POS = 0;
+<i> 10</i> const int FREE_END_POS = 2;
+<i> 11</i> const int SLOT_START = 4;
+<i> 12</i> const int SLOT_SIZE = 4;
+<i> 13</i> 
+<i> 14</i> static int getShort(const char* p, int pos)
+<i> 15</i> {
+<i> 16</i>     unsigned short x;
+<i> 17</i>     memcpy(&amp;x, p + pos, 2);
+<i> 18</i>     return x;
+<i> 19</i> }
+<i> 20</i> 
+<i> 21</i> static void setShort(char* p, int pos, int value)
+<i> 22</i> {
+<i> 23</i>     unsigned short x = value;
+<i> 24</i>     memcpy(p + pos, &amp;x, 2);
+<i> 25</i> }
+<i> 26</i> 
+<i> 27</i> // 第 i 个槽的偏移和长度
+<i> 28</i> static int slotOffset(const char* p, int i)
+<i> 29</i> {
+<i> 30</i>     return getShort(p, SLOT_START + i * SLOT_SIZE);
+<i> 31</i> }
+<i> 32</i> 
+<i> 33</i> static int slotLength(const char* p, int i)
+<i> 34</i> {
+<i> 35</i>     return getShort(p, SLOT_START + i * SLOT_SIZE + 2);
+<i> 36</i> }
+<i> 37</i> 
+<i> 38</i> static void setSlot(char* p, int i, int offset, int length)
+<i> 39</i> {
+<i> 40</i>     setShort(p, SLOT_START + i * SLOT_SIZE, offset);
+<i> 41</i>     setShort(p, SLOT_START + i * SLOT_SIZE + 2, length);</pre></details><h3>先把 Alice 编码</h3><p>从左向右读 encodeRow。每一列前面先存一个字节表示是否为空。遇到 NULL 便跳到下一列。非空整数在这份实现里写 8 字节；字符串先写 2 字节长度，再写实际字节。这里说的是当前文件格式，不能套用其他数据库 INT 的存储宽度。</p><details><summary>展开源码　src/system/table.cpp　L67–93</summary><pre><i> 67</i> vector&lt;char&gt; Table::encodeRow(const Row&amp; row)
+<i> 68</i> {
+<i> 69</i>     vector&lt;char&gt; buf;
+<i> 70</i>     for (int i = 0; i &lt; (int)meta.columns.size(); i++) {
+<i> 71</i>         const Value&amp; v = row[i];
+<i> 72</i>         if (v.isNull) {
+<i> 73</i>             buf.push_back(1);
+<i> 74</i>             continue;
+<i> 75</i>         }
+<i> 76</i>         buf.push_back(0);
+<i> 77</i> 
+<i> 78</i>         DataType t = meta.columns[i].type;
+<i> 79</i>         if (t == TYPE_INT) {
+<i> 80</i>             const char* p = (const char*)&amp;v.i;
+<i> 81</i>             buf.insert(buf.end(), p, p + 8);
+<i> 82</i>         } else if (t == TYPE_FLOAT) {
+<i> 83</i>             const char* p = (const char*)&amp;v.f;
+<i> 84</i>             buf.insert(buf.end(), p, p + 8);
+<i> 85</i>         } else {
+<i> 86</i>             unsigned short len = v.s.size();
+<i> 87</i>             const char* p = (const char*)&amp;len;
+<i> 88</i>             buf.insert(buf.end(), p, p + 2);
+<i> 89</i>             buf.insert(buf.end(), v.s.begin(), v.s.end());
+<i> 90</i>         }
+<i> 91</i>     }
+<i> 92</i>     return buf;
+<i> 93</i> }</pre></details><table><tr><th>值</th><th>编码组成</th><th>字节数</th></tr><tr><td>1</td><td>非空标记 + 整数</td><td>1 + 8 = 9</td></tr><tr><td>Alice</td><td>非空标记 + 长度 + 5 个英文字符</td><td>1 + 2 + 5 = 8</td></tr><tr><td>20</td><td>非空标记 + 整数</td><td>1 + 8 = 9</td></tr><tr><td>合计</td><td>不含页头和槽</td><td>26</td></tr></table><p>假设空表的第一页刚开始使用。页头的前 2 字节保存槽数，后 2 字节保存空闲区末端 freeEnd，初值为 8192。写入时先减掉 26，得到 8166。把记录放在 [8166,8192)，把 (8166,26) 写进槽 0，最终返回 RID(0,0)。</p><pre>低地址                                               高地址
+0       4          8                  8166              8192
+[ 页头 ][ 槽 0   ][      连续空闲区       ][ Alice 的 26 字节 ]
+        8166,26 ──────────────────────┘
+        目录向右增长 →             ← 记录向左增长</pre><p>第二条 Bob 比 Alice 少两个字符，记录长 24。freeEnd 变成 8142。槽目录现在占 8 字节，加上页头共 12 字节，剩余连续空间为 8142 − 12 = 8130 字节。读 Bob 时直接查槽 1，无须从头解码 Alice。</p><details><summary>展开源码　src/record/record_file.cpp　L86–119</summary><pre><i> 86</i> int RecordFile::insertIntoPage(const vector&lt;char&gt;&amp; rec)
+<i> 87</i> {
+<i> 88</i>     int slots = getShort(page, SLOT_COUNT_POS);
+<i> 89</i>     int freeEnd = getShort(page, FREE_END_POS);
+<i> 90</i> 
+<i> 91</i>     // 先找有没有空槽可以重复用
+<i> 92</i>     int slot = -1;
+<i> 93</i>     for (int i = 0; i &lt; slots; i++) {
+<i> 94</i>         if (slotLength(page, i) == 0) {
+<i> 95</i>             slot = i;
+<i> 96</i>             break;
+<i> 97</i>         }
+<i> 98</i>     }
+<i> 99</i> 
+<i>100</i>     int need = rec.size();
+<i>101</i>     if (slot == -1) {
+<i>102</i>         need += SLOT_SIZE;   // 要新开一个槽
+<i>103</i>     }
+<i>104</i>     int freeSpace = freeEnd - (SLOT_START + slots * SLOT_SIZE);
+<i>105</i>     if (freeSpace &lt; need) {
+<i>106</i>         return -1;
+<i>107</i>     }
+<i>108</i> 
+<i>109</i>     if (slot == -1) {
+<i>110</i>         slot = slots;
+<i>111</i>         slots++;
+<i>112</i>         setShort(page, SLOT_COUNT_POS, slots);
+<i>113</i>     }
+<i>114</i>     freeEnd -= rec.size();
+<i>115</i>     memcpy(page + freeEnd, rec.data(), rec.size());
+<i>116</i>     setShort(page, FREE_END_POS, freeEnd);
+<i>117</i>     setSlot(page, slot, freeEnd, rec.size());
+<i>118</i>     return slot;
+<i>119</i> }</pre></details><details><summary>展开源码　src/record/record_file.cpp　L148–166</summary><pre><i>148</i> bool RecordFile::get(RID rid, vector&lt;char&gt;&amp; rec)
+<i>149</i> {
+<i>150</i>     if (rid.page &lt; 0 || rid.page &gt;= file-&gt;pageCount()) {
+<i>151</i>         return false;
+<i>152</i>     }
+<i>153</i>     file-&gt;readPage(rid.page, page);
+<i>154</i>     if (rid.slot &lt; 0 || rid.slot &gt;= getShort(page, SLOT_COUNT_POS)) {
+<i>155</i>         return false;
+<i>156</i>     }
+<i>157</i> 
+<i>158</i>     int len = slotLength(page, rid.slot);
+<i>159</i>     if (len == 0) {
+<i>160</i>         return false;
+<i>161</i>     }
+<i>162</i>     int off = slotOffset(page, rid.slot);
+<i>163</i>     rec.assign(page + off, page + off + len);
+<i>164</i>     return true;
+<i>165</i> }
+<i>166</i> </pre></details><h3>空槽与空闲空间的差别</h3><p>删除 Alice 会把槽长度置为 0。下次可以复用槽 0，省下新开槽的 4 字节。旧的 26 字节没有自动搬移或并入连续空闲区。insert 只先试最后一页，放不下就追加页，所以旧页即使有空位也可能继续闲置。这里用空间利用率换取了很短的插入路径。</p><details><summary>展开源码　src/record/record_file.cpp　L121–146</summary><pre><i>121</i> RID RecordFile::insert(const vector&lt;char&gt;&amp; rec)
+<i>122</i> {
+<i>123</i>     if (rec.empty() || (int)rec.size() &gt; PAGE_SIZE - SLOT_START - SLOT_SIZE) {
+<i>124</i>         throw runtime_error(&quot;record is too large&quot;);
+<i>125</i>     }
+<i>126</i> 
+<i>127</i>     RID rid;
+<i>128</i>     int n = file-&gt;pageCount();
+<i>129</i>     // 只试最后一页，放不下就开新页
+<i>130</i>     if (n &gt; 0) {
+<i>131</i>         file-&gt;readPage(n - 1, page);
+<i>132</i>         int slot = insertIntoPage(rec);
+<i>133</i>         if (slot != -1) {
+<i>134</i>             file-&gt;writePage(n - 1, page);
+<i>135</i>             rid.page = n - 1;
+<i>136</i>             rid.slot = slot;
+<i>137</i>             return rid;
+<i>138</i>         }
+<i>139</i>     }
+<i>140</i> 
+<i>141</i>     initPage(page);
+<i>142</i>     int slot = insertIntoPage(rec);
+<i>143</i>     rid.page = file-&gt;appendPage(page);
+<i>144</i>     rid.slot = slot;
+<i>145</i>     return rid;
+<i>146</i> }</pre></details><aside>独立验证　在项目根目录另开终端运行 python3 study/space.py。每行只有一个整数和一段字符串。500 条 10 字节短串实测 2 页，900 字节长串实测 63 页。长记录连槽占 916 字节，一页可放 8 条，500 ÷ 8 向上取整恰好是 63。声明同为 VARCHAR(1000)，实际占用随内容变化。</aside><h2 id="c6"><small>第 06 讲</small>从 RID 反推 B+ 树</h2><h3>为什么索引只存键和位置</h3><p>现在知道 RID(0,0) 可以读出 Alice。还有一个反方向的问题，手里只有 id = 1，怎么知道该拿哪个 RID？全表扫描会把所有行拿出来逐个比。索引提前保存按键排好序的映射，允许查询直接走到一小段候选位置。代价是每次写表还得更新这份映射。</p><pre>               内部节点 [ 20 │ 40 ]
+               /         │         \\
+       [ 5, 12 ] → [ 20, 31 ] → [ 40, 51 ]
+                       │
+                    键 31 → RID → .dat 中的一行</pre><p>图中省略了每个键旁边的 RID。内部节点有两个分隔键、三个孩子页号。查 31 时越过 20，在 40 前停下，取中间的孩子。叶子里才有记录的位置。图是缩小后的示意，实际容量由页大小、节点头和键宽决定。</p><details><summary>展开源码　src/index/bplus_tree.cpp　L9–32</summary><pre><i>  9</i> // 节点页的格式：
+<i> 10</i> //   [0] 是否叶子  [4..8) 键的个数  [8..12) next  [16..) 内容
+<i> 11</i> //   叶子：   个数 x (键 + RID)
+<i> 12</i> //   内部节点：(个数+1) 个孩子页号，然后是 个数 个键
+<i> 13</i> const int NODE_HEAD = 16;
+<i> 14</i> 
+<i> 15</i> int compareKey(const Key&amp; a, const Key&amp; b)
+<i> 16</i> {
+<i> 17</i>     for (int i = 0; i &lt; a.n; i++) {
+<i> 18</i>         if (a.v[i] &lt; b.v[i]) return -1;
+<i> 19</i>         if (a.v[i] &gt; b.v[i]) return 1;
+<i> 20</i>     }
+<i> 21</i>     return 0;
+<i> 22</i> }
+<i> 23</i> 
+<i> 24</i> BPlusTree::BPlusTree(const string&amp; path)
+<i> 25</i> {
+<i> 26</i>     file = new PageFile(path);
+<i> 27</i>     char buf[PAGE_SIZE];
+<i> 28</i>     file-&gt;readPage(0, buf);
+<i> 29</i>     memcpy(&amp;root, buf, 4);
+<i> 30</i>     memcpy(&amp;keyCols, buf + 4, 4);
+<i> 31</i> }
+<i> 32</i> </pre></details><h3>重复值让等号变得重要</h3><p>想象键 20 出现三次，刚好横跨两片叶子。查找时若遇到分隔键 20 就直接向右，会漏掉左边的 20。findLeaf 在普通查询时只越过严格小于目标的边界，先落到偏左的一片；findEqual 再沿 next 向右收集，遇到更大的值才结束。插入则在相等时向右，把新项放在相同键之后。源码里只有一个等号的区别。</p><details><summary>展开源码　src/index/bplus_tree.cpp　L155–176</summary><pre><i>155</i> int BPlusTree::findLeaf(const Key&amp; key, bool forInsert, vector&lt;int&gt;* path, Node&amp; leaf)
+<i>156</i> {
+<i>157</i>     int id = root;
+<i>158</i>     while (true) {
+<i>159</i>         leaf = readNode(id);
+<i>160</i>         if (leaf.leaf) {
+<i>161</i>             return id;
+<i>162</i>         }
+<i>163</i>         if (path != nullptr) {
+<i>164</i>             path-&gt;push_back(id);
+<i>165</i>         }
+<i>166</i> 
+<i>167</i>         int i = 0;
+<i>168</i>         int n = leaf.keys.size();
+<i>169</i>         if (forInsert) {
+<i>170</i>             while (i &lt; n &amp;&amp; compareKey(key, leaf.keys[i]) &gt;= 0) i++;
+<i>171</i>         } else {
+<i>172</i>             while (i &lt; n &amp;&amp; compareKey(key, leaf.keys[i]) &gt; 0) i++;
+<i>173</i>         }
+<i>174</i>         id = leaf.children[i];
+<i>175</i>     }
+<i>176</i> }</pre></details><details><summary>展开源码　src/index/bplus_tree.cpp　L287–308</summary><pre><i>287</i> vector&lt;RID&gt; BPlusTree::findEqual(const Key&amp; key)
+<i>288</i> {
+<i>289</i>     vector&lt;RID&gt; result;
+<i>290</i>     Node leaf;
+<i>291</i>     findLeaf(key, false, nullptr, leaf);
+<i>292</i>     while (true) {
+<i>293</i>         for (int i = 0; i &lt; (int)leaf.keys.size(); i++) {
+<i>294</i>             int c = compareKey(leaf.keys[i], key);
+<i>295</i>             if (c &gt; 0) {
+<i>296</i>                 return result;
+<i>297</i>             }
+<i>298</i>             if (c == 0) {
+<i>299</i>                 result.push_back(leaf.rids[i]);
+<i>300</i>             }
+<i>301</i>         }
+<i>302</i>         if (leaf.next == -1) {
+<i>303</i>             return result;
+<i>304</i>         }
+<i>305</i>         leaf = readNode(leaf.next);
+<i>306</i>     }
+<i>307</i> }
+<i>308</i> </pre></details><p>查闭区间 [12,40] 时，先定位 12 所在叶子，跳过 5，读出 12、20、31、40。遇到 51 就可以结束，因为后面不可能再有更小的键。查询仍在遍历叶子中的元素，但跳过了与范围无关的其他页。范围很宽时，读很多叶子再逐行回表未必比顺序读表便宜。</p><details><summary>展开源码　src/index/bplus_tree.cpp　L309–338</summary><pre><i>309</i> vector&lt;RID&gt; BPlusTree::findRange(long long low, long long high)
+<i>310</i> {
+<i>311</i>     vector&lt;RID&gt; result;
+<i>312</i>     if (low &gt; high) {
+<i>313</i>         return result;
+<i>314</i>     }
+<i>315</i> 
+<i>316</i>     Key k;
+<i>317</i>     k.n = 1;
+<i>318</i>     k.v[0] = low;
+<i>319</i>     Node leaf;
+<i>320</i>     findLeaf(k, false, nullptr, leaf);
+<i>321</i>     while (true) {
+<i>322</i>         for (int i = 0; i &lt; (int)leaf.keys.size(); i++) {
+<i>323</i>             long long x = leaf.keys[i].v[0];
+<i>324</i>             if (x &lt; low) {
+<i>325</i>                 continue;
+<i>326</i>             }
+<i>327</i>             if (x &gt; high) {
+<i>328</i>                 return result;
+<i>329</i>             }
+<i>330</i>             result.push_back(leaf.rids[i]);
+<i>331</i>         }
+<i>332</i>         if (leaf.next == -1) {
+<i>333</i>             return result;
+<i>334</i>         }
+<i>335</i>         leaf = readNode(leaf.next);
+<i>336</i>     }
+<i>337</i> }
+<i>338</i> </pre></details><h3>手推一次分裂</h3><p>假设教学用叶子最多存 3 项。已有 [10,20,40]，插入 30 后有 4 项。先按序放入，再从中间分成两半。原页留 [10,20]，新页放 [30,40]。让新页接住原来的后继，再让原页指向新页，否则范围查询会在这里断开。</p><pre>插入前    [10,20,40] ──────────→ 旧后继
+插入后    [10,20] → [30,40] ──→ 旧后继
+                 ↑
+           父节点增加分隔键 30</pre><p>父节点需要知道新孩子负责哪一段，所以右叶首键 30 也出现在父节点里。下降时把经过的祖先页号存在 path。分裂后弹出最近的父页，插入边界和孩子。父页也溢出就继续向上，路径用尽时增加新根。树的高度在根分裂时才增加。</p><details><summary>展开源码　src/index/bplus_tree.cpp　L178–228</summary><pre><i>178</i> void BPlusTree::insert(const Key&amp; key, RID rid)
+<i>179</i> {
+<i>180</i>     vector&lt;int&gt; path;
+<i>181</i>     Node leaf;
+<i>182</i>     int id = findLeaf(key, true, &amp;path, leaf);
+<i>183</i> 
+<i>184</i>     // 放在所有相同键的后面
+<i>185</i>     int pos = 0;
+<i>186</i>     while (pos &lt; (int)leaf.keys.size() &amp;&amp; compareKey(leaf.keys[pos], key) &lt;= 0) {
+<i>187</i>         pos++;
+<i>188</i>     }
+<i>189</i>     leaf.keys.insert(leaf.keys.begin() + pos, key);
+<i>190</i>     leaf.rids.insert(leaf.rids.begin() + pos, rid);
+<i>191</i> 
+<i>192</i>     if ((int)leaf.keys.size() &lt;= leafMax()) {
+<i>193</i>         writeNode(id, leaf);
+<i>194</i>         return;
+<i>195</i>     }
+<i>196</i> 
+<i>197</i>     // 叶子满了，从中间劈成两半，右半边放到新页
+<i>198</i>     int mid = leaf.keys.size() / 2;
+<i>199</i>     Node right;
+<i>200</i>     right.leaf = true;
+<i>201</i>     right.keys.assign(leaf.keys.begin() + mid, leaf.keys.end());
+<i>202</i>     right.rids.assign(leaf.rids.begin() + mid, leaf.rids.end());
+<i>203</i>     leaf.keys.resize(mid);
+<i>204</i>     leaf.rids.resize(mid);
+<i>205</i> 
+<i>206</i>     right.next = leaf.next;
+<i>207</i>     int rightId = newNode(right);
+<i>208</i>     leaf.next = rightId;
+<i>209</i>     writeNode(id, leaf);
+<i>210</i> 
+<i>211</i>     // 右边叶子的第一个键作为分隔键交给父节点
+<i>212</i>     insertIntoParent(path, id, right.keys[0], rightId);
+<i>213</i> }
+<i>214</i> 
+<i>215</i> void BPlusTree::insertIntoParent(vector&lt;int&gt;&amp; path, int left, const Key&amp; sep, int right)
+<i>216</i> {
+<i>217</i>     if (path.empty()) {
+<i>218</i>         // 分裂的是根，长出一个新根，树高 +1
+<i>219</i>         Node r;
+<i>220</i>         r.leaf = false;
+<i>221</i>         r.keys.push_back(sep);
+<i>222</i>         r.children.push_back(left);
+<i>223</i>         r.children.push_back(right);
+<i>224</i>         root = newNode(r);
+<i>225</i>         writeHeader();
+<i>226</i>         return;
+<i>227</i>     }
+<i>228</i> </pre></details><h3>删除的简化具体在哪里</h3><p>成绩表有两条 sid = 1 的记录。若只删 90 分那条，必须匹配键 1 和那条记录的 RID。erase 真正移除对应叶项并写回。当前实现没有继续做兄弟借位或合并，空叶也可能保留。查找仍可以沿链继续，长期大量删除则可能让树变稀疏。</p><details><summary>展开源码　src/index/bplus_tree.cpp　L261–286</summary><pre><i>261</i> bool BPlusTree::erase(const Key&amp; key, RID rid)
+<i>262</i> {
+<i>263</i>     Node leaf;
+<i>264</i>     int id = findLeaf(key, false, nullptr, leaf);
+<i>265</i>     while (true) {
+<i>266</i>         for (int i = 0; i &lt; (int)leaf.keys.size(); i++) {
+<i>267</i>             int c = compareKey(leaf.keys[i], key);
+<i>268</i>             if (c &gt; 0) {
+<i>269</i>                 return false;
+<i>270</i>             }
+<i>271</i>             if (c == 0 &amp;&amp; sameRID(leaf.rids[i], rid)) {
+<i>272</i>                 leaf.keys.erase(leaf.keys.begin() + i);
+<i>273</i>                 leaf.rids.erase(leaf.rids.begin() + i);
+<i>274</i>                 writeNode(id, leaf);
+<i>275</i>                 return true;
+<i>276</i>             }
+<i>277</i>         }
+<i>278</i>         // 相同的键可能延续到右边的叶子
+<i>279</i>         if (leaf.next == -1) {
+<i>280</i>             return false;
+<i>281</i>         }
+<i>282</i>         id = leaf.next;
+<i>283</i>         leaf = readNode(id);
+<i>284</i>     }
+<i>285</i> }
+<i>286</i> </pre></details><aside>把三种编号写到纸上　学号是用户数据；RID.page 指向数据文件的一页；树内部的孩子页号指向索引文件的一页。即使三个数字碰巧相同，也不能互相替代。</aside><h2 id="c7"><small>第 07 讲</small>选择索引与回表</h2><h3>先看只有三步的总控函数</h3><details><summary>展开源码　src/query/select.cpp　L609–616</summary><pre><i>609</i> QueryResult Executor::runSelect(SelectStmt q)
+<i>610</i> {
+<i>611</i>     SelectState st;
+<i>612</i>     st.q = &amp;q;
+<i>613</i>     bindSelect(st);
+<i>614</i>     enumerate(st, 0);
+<i>615</i>     return makeResult(st);
+<i>616</i> }</pre></details><p>bindSelect 准备表、列和条件；enumerate 逐步找到满足要求的行；makeResult 整理输出。st 是三步共享的工作区。读下面两个循环时，请一直分清“遍历索引定义”和“遍历数据行”。前者通常只有几项，后者可能有几十万行。</p><h3>第一轮寻找完整等值键</h3><pre>SELECT name FROM student WHERE age &gt; 18 AND id = 1;</pre><p>useIndex 先从表的元数据取每一个索引。对某个索引的每一列，它都在 WHERE 条件中寻找一个可以使用的等号。age &gt; 18 只能提供下界，不能给出唯一键值。id = 1 则提供完整的主键，于是 lookup 直接得到一批 RID。两个条件在 SQL 中交换书写位置，这个例子的选择仍然一样。</p><details><summary>展开源码　src/query/select.cpp　L309–339</summary><pre><i>309</i> static bool useIndex(SelectState&amp; st, int depth, vector&lt;RID&gt;&amp; rids)
+<i>310</i> {
+<i>311</i>     Table* t = st.tables[depth];
+<i>312</i>     const vector&lt;Condition&gt;&amp; where = st.q-&gt;where;
+<i>313</i> 
+<i>314</i>     for (int i = 0; i &lt; (int)t-&gt;meta.indexes.size(); i++) {
+<i>315</i>         const vector&lt;string&gt;&amp; cols = t-&gt;meta.indexes[i].columns;
+<i>316</i>         Key key;
+<i>317</i>         key.n = cols.size();
+<i>318</i>         bool ok = true;
+<i>319</i>         for (int j = 0; j &lt; key.n &amp;&amp; ok; j++) {
+<i>320</i>             int colNo = t-&gt;meta.findColumn(cols[j]);
+<i>321</i>             bool found = false;
+<i>322</i>             for (const Condition&amp; c : where) {
+<i>323</i>                 CondOp op;
+<i>324</i>                 long long v;
+<i>325</i>                 if (getBound(st, c, depth, colNo, op, v) &amp;&amp; op == OP_EQ) {
+<i>326</i>                     key.v[j] = v;
+<i>327</i>                     found = true;
+<i>328</i>                     break;
+<i>329</i>                 }
+<i>330</i>             }
+<i>331</i>             if (!found) {
+<i>332</i>                 ok = false;
+<i>333</i>             }
+<i>334</i>         }
+<i>335</i>         if (ok) {
+<i>336</i>             rids = t-&gt;lookup(i, key);
+<i>337</i>             return true;
+<i>338</i>         }
+<i>339</i>     }</pre></details><p>联合索引 (a,b) 可以把键理解为两个整数按先后组成的有序对。a = 3 AND b = 5 给出完整的 (3,5)。只有 a = 3 时，当前代码不会利用这棵联合树做前缀扫描。若有多个完整匹配的索引，返回元数据中先遇到的那个。这里没有统计信息或代价估算。</p><h3>第二轮才尝试单列范围</h3><p>假设把条件换成 age &gt; 18 AND age &lt;= 21 AND age &gt;= 20。整数大于 18 等价于至少 19，再与至少 20 相交，最后得到 [20,21]。代码用 max 提高下界、min 降低上界，统一交给 lookupRange。没有合适的索引时 useIndex 才返回 false。</p><details><summary>展开源码　src/query/select.cpp　L341–376</summary><pre><i>341</i>     for (int i = 0; i &lt; (int)t-&gt;meta.indexes.size(); i++) {
+<i>342</i>         if (t-&gt;meta.indexes[i].columns.size() != 1) {
+<i>343</i>             continue;
+<i>344</i>         }
+<i>345</i>         int colNo = t-&gt;meta.findColumn(t-&gt;meta.indexes[i].columns[0]);
+<i>346</i>         long long low = LLONG_MIN;
+<i>347</i>         long long high = LLONG_MAX;
+<i>348</i>         bool found = false;
+<i>349</i>         for (const Condition&amp; c : where) {
+<i>350</i>             CondOp op;
+<i>351</i>             long long v;
+<i>352</i>             if (!getBound(st, c, depth, colNo, op, v)) {
+<i>353</i>                 continue;
+<i>354</i>             }
+<i>355</i>             found = true;
+<i>356</i>             // 整数的 x &gt; 5 就是 x &gt;= 6，所以全都换成闭区间 [low, high]
+<i>357</i>             if (op == OP_EQ) {
+<i>358</i>                 low = max(low, v);
+<i>359</i>                 high = min(high, v);
+<i>360</i>             } else if (op == OP_GT) {
+<i>361</i>                 low = max(low, v + 1);
+<i>362</i>             } else if (op == OP_GE) {
+<i>363</i>                 low = max(low, v);
+<i>364</i>             } else if (op == OP_LT) {
+<i>365</i>                 high = min(high, v - 1);
+<i>366</i>             } else if (op == OP_LE) {
+<i>367</i>                 high = min(high, v);
+<i>368</i>             }
+<i>369</i>         }
+<i>370</i>         if (found) {
+<i>371</i>             rids = t-&gt;lookupRange(i, low, high);
+<i>372</i>             return true;
+<i>373</i>         }
+<i>374</i>     }
+<i>375</i>     return false;
+<i>376</i> }</pre></details><h3>两个返回通道决定是否扫表</h3><table><tr><th>useIndex 返回</th><th>rids</th><th>接下来发生什么</th></tr><tr><td>true</td><td>一个或多个位置</td><td>逐个 getRow，检查其余条件</td></tr><tr><td>true</td><td>空</td><td>索引已经证明无匹配，循环零次</td></tr><tr><td>false</td><td>未提供候选集</td><td>按页读取所有有效行</td></tr></table><details><summary>展开源码　src/query/select.cpp　L382–416</summary><pre><i>382</i> static void enumerate(SelectState&amp; st, int depth)
+<i>383</i> {
+<i>384</i>     if (depth == (int)st.tables.size()) {
+<i>385</i>         emitRow(st);
+<i>386</i>         return;
+<i>387</i>     }
+<i>388</i> 
+<i>389</i>     Table* t = st.tables[depth];
+<i>390</i>     vector&lt;RID&gt; rids;
+<i>391</i>     if (useIndex(st, depth, rids)) {
+<i>392</i>         for (RID rid : rids) {
+<i>393</i>             if (!t-&gt;getRow(rid, st.rows[depth])) {
+<i>394</i>                 continue;
+<i>395</i>             }
+<i>396</i>             st.rids[depth] = rid;
+<i>397</i>             if (rowPasses(st, depth)) {
+<i>398</i>                 enumerate(st, depth + 1);
+<i>399</i>             }
+<i>400</i>         }
+<i>401</i>     }
+<i>402</i>     else {
+<i>403</i>         // 全表扫描，一页一页地读
+<i>404</i>         vector&lt;RID&gt; pageRids;
+<i>405</i>         vector&lt;Row&gt; pageRows;
+<i>406</i>         for (int p = 0; p &lt; t-&gt;pageCount(); p++) {
+<i>407</i>             t-&gt;readPage(p, pageRids, pageRows);
+<i>408</i>             for (int i = 0; i &lt; (int)pageRows.size(); i++) {
+<i>409</i>                 st.rows[depth] = pageRows[i];
+<i>410</i>                 st.rids[depth] = pageRids[i];
+<i>411</i>                 if (rowPasses(st, depth)) {
+<i>412</i>                     enumerate(st, depth + 1);
+<i>413</i>                 }
+<i>414</i>             }
+<i>415</i>         }
+<i>416</i>     }</pre></details><p>索引命中只说明主键是 1。把年龄限制换成 age &gt; 20，树还会给出相同的位置；回表读到 20，rowPasses 才能把它排除。两个分支都会调用 rowPasses，目的就是让结果遵守完整的 WHERE。本讲开头的交互示意可对照这三种路径。</p><aside>实际验证　先执行下方第一句，再删年龄索引并重复查询。两次结果都应为 Bob。结果相同只能证明答案一致。要证明访问路径改变，请对照 useIndex 的两次循环，或在调试器里观察其返回值。执行最后一句恢复练习环境。</aside><pre>SELECT name FROM student WHERE age &gt; 20;
+ALTER TABLE student DROP INDEX ix_age;
+SELECT name FROM student WHERE age &gt; 20;
+ALTER TABLE student ADD INDEX ix_age (age);</pre><h2 id="c8"><small>第 08 讲</small>从一张表走到两张表</h2><pre>SELECT student.name,score.grade FROM student,score WHERE student.id = score.sid AND student.id = 1;</pre><h3>把递归展开成两个循环</h3><p>先暂时忘掉索引。两张表各取一行共有 2 × 3 = 6 种组合。只有 Alice 配 90 和 Alice 配 85 同时满足两条条件。下面是等价思路的伪代码，实际源码用同一个函数递归处理任意层数。</p><pre>for 学生 in student:
+    如果 学生.id != 1，跳过这名学生
+    for 成绩 in score:
+        如果 成绩.sid == 学生.id:
+            输出 学生.name 和 成绩.grade</pre><p>depth 是当前正在取第几张表，st.rows 存各层已经选好的行。进入下一层时保留前面各行。返回上一层时，当前循环继续取下一个候选。当 depth 等于表的数量，所有位置都已填好，调用 emitRow 输出一次。单表查询也走这条路，只需要填一个位置。</p><details><summary>展开源码　src/query/select.cpp　L382–415</summary><pre><i>382</i> static void enumerate(SelectState&amp; st, int depth)
+<i>383</i> {
+<i>384</i>     if (depth == (int)st.tables.size()) {
+<i>385</i>         emitRow(st);
+<i>386</i>         return;
+<i>387</i>     }
+<i>388</i> 
+<i>389</i>     Table* t = st.tables[depth];
+<i>390</i>     vector&lt;RID&gt; rids;
+<i>391</i>     if (useIndex(st, depth, rids)) {
+<i>392</i>         for (RID rid : rids) {
+<i>393</i>             if (!t-&gt;getRow(rid, st.rows[depth])) {
+<i>394</i>                 continue;
+<i>395</i>             }
+<i>396</i>             st.rids[depth] = rid;
+<i>397</i>             if (rowPasses(st, depth)) {
+<i>398</i>                 enumerate(st, depth + 1);
+<i>399</i>             }
+<i>400</i>         }
+<i>401</i>     }
+<i>402</i>     else {
+<i>403</i>         // 全表扫描，一页一页地读
+<i>404</i>         vector&lt;RID&gt; pageRids;
+<i>405</i>         vector&lt;Row&gt; pageRows;
+<i>406</i>         for (int p = 0; p &lt; t-&gt;pageCount(); p++) {
+<i>407</i>             t-&gt;readPage(p, pageRids, pageRows);
+<i>408</i>             for (int i = 0; i &lt; (int)pageRows.size(); i++) {
+<i>409</i>                 st.rows[depth] = pageRows[i];
+<i>410</i>                 st.rids[depth] = pageRids[i];
+<i>411</i>                 if (rowPasses(st, depth)) {
+<i>412</i>                     enumerate(st, depth + 1);
+<i>413</i>                 }
+<i>414</i>             }
+<i>415</i>         }</pre></details><h3>条件什么时候能判断</h3><p>绑定时给每个条件记录 condDepth。student.id = 1 只用到表 0，取到学生便可判断。student.id = score.sid 同时用表 0 和表 1，最早在第 1 层才能完整判断。取两侧表号的最大值，就是最后一个必需输入出现的位置。</p><details><summary>展开源码　src/query/select.cpp　L179–189</summary><pre><i>179</i>         // 这个条件用到的最后一张表
+<i>180</i>         int depth = c.left.t;
+<i>181</i>         if (c.rightIsColumn) {
+<i>182</i>             depth = max(depth, c.rightCol.t);
+<i>183</i>         }
+<i>184</i>         st.condDepth.push_back(depth);
+<i>185</i>     }
+<i>186</i> 
+<i>187</i>     st.rows.resize(st.tables.size());
+<i>188</i>     st.rids.resize(st.tables.size());
+<i>189</i> }</pre></details><details><summary>展开源码　src/query/select.cpp　L260–274</summary><pre><i>260</i> static bool rowPasses(SelectState&amp; st, int depth)
+<i>261</i> {
+<i>262</i>     for (int i = 0; i &lt; (int)st.q-&gt;where.size(); i++) {
+<i>263</i>         if (st.condDepth[i] == depth &amp;&amp; !checkCondition(st, st.q-&gt;where[i])) {
+<i>264</i>             return false;
+<i>265</i>         }
+<i>266</i>     }
+<i>267</i>     return true;
+<i>268</i> }
+<i>269</i> 
+<i>270</i> // ======================= 3. 选索引 =======================
+<i>271</i> 
+<i>272</i> // 条件 c 是不是 &quot;第 depth 张表的第 colNo 列 op 一个已知的整数&quot;？
+<i>273</i> // 已知的整数可以是常量，也可以是前面已经取到行的表里的列（连接条件）。
+<i>274</i> // 如果本表的列写在右边（a.x &lt; b.y 里的 b.y），就把比较符反过来。</pre></details><p>把外层条件尽早判断叫作谓词下推。Bob 在外层失败，就不必再为 Bob 枚举成绩。这里还有第二种节约：取到 Alice 以后，内层要比较的 student.id 已经是常量 1，可以把连接条件用于查 score.sid 的外键索引。前者减少进入内层的次数，后者减少每次内层要读的行数。</p><details><summary>展开源码　src/query/select.cpp　L275–308</summary><pre><i>275</i> static bool getBound(SelectState&amp; st, const Condition&amp; c, int depth, int colNo, CondOp&amp; op, long long&amp; v)
+<i>276</i> {
+<i>277</i>     if (c.op != OP_EQ &amp;&amp; c.op != OP_LT &amp;&amp; c.op != OP_LE &amp;&amp; c.op != OP_GT &amp;&amp; c.op != OP_GE) {
+<i>278</i>         return false;
+<i>279</i>     }
+<i>280</i> 
+<i>281</i>     const Value* other = nullptr;
+<i>282</i>     op = c.op;
+<i>283</i>     if (c.left.t == depth &amp;&amp; c.left.c == colNo) {
+<i>284</i>         if (!c.rightIsColumn) {
+<i>285</i>             other = &amp;c.rightValue;
+<i>286</i>         } else if (c.rightCol.t &lt; depth) {
+<i>287</i>             other = &amp;valueOf(st, c.rightCol);
+<i>288</i>         }
+<i>289</i>     }
+<i>290</i>     else if (c.rightIsColumn &amp;&amp; c.rightCol.t == depth &amp;&amp; c.rightCol.c == colNo &amp;&amp; c.left.t &lt; depth) {
+<i>291</i>         other = &amp;valueOf(st, c.left);
+<i>292</i>         if (op == OP_LT) op = OP_GT;
+<i>293</i>         else if (op == OP_LE) op = OP_GE;
+<i>294</i>         else if (op == OP_GT) op = OP_LT;
+<i>295</i>         else if (op == OP_GE) op = OP_LE;
+<i>296</i>     }
+<i>297</i> 
+<i>298</i>     if (other == nullptr || other-&gt;isNull || other-&gt;type != TYPE_INT) {
+<i>299</i>         return false;
+<i>300</i>     }
+<i>301</i>     v = other-&gt;i;
+<i>302</i>     return true;
+<i>303</i> }
+<i>304</i> 
+<i>305</i> // 规则很简单：
+<i>306</i> //   先找一个&quot;每一列都有等值条件&quot;的索引，用等值查找；
+<i>307</i> //   没有的话，再找一个单列索引上有范围条件的，用范围查找；
+<i>308</i> //   都没有就返回 false，外面去全表扫描。</pre></details><p>getBound 还要处理比较方向。假设外层值 x 已知，当前列 y 在右边，x &lt; y 要转为 y &gt; x。相等比较反过来仍然相等。若另一张表尚未取值，或者输入不是可用的非空整数，就不能把它当作当前索引的已知边界。</p><table><tr><th>策略示意</th><th>外层候选</th><th>内层候选累计</th></tr><tr><td>全部组合后再过滤</td><td>2</td><td>6</td></tr><tr><td>先扫学生并排除 Bob</td><td>2</td><td>3</td></tr><tr><td>主键定位 Alice，再用 sid 索引</td><td>1</td><td>2</td></tr></table><aside>这些是按样例推导的候选行数，不等于实际磁盘 I/O 次数。程序按 FROM 顺序枚举，没有自动重排连接顺序。换一个表序，能够提前利用的条件也会发生变化。</aside><h2 id="c9"><small>第 09 讲</small>从一批行得到一个结果</h2><h3>投影与排序使用不同的列</h3><pre>SELECT name FROM student ORDER BY age DESC LIMIT 1 OFFSET 0;</pre><p>结果只展示姓名，要选出年龄最大的学生却还需要年龄。emitRow 分别保存 outRows 和 outKeys。可以把它们写成两列草稿，第一行 Alice 和 20，第二行 Bob 和 21。makeResult 对行下标稳定排序得到 [1,0]，从位置 0 取一条，因此展示 Bob。把 OFFSET 改成 1 就得到 Alice。LIMIT 在结果阶段生效，不能推断前面只查了一行。</p><details><summary>展开源码　src/query/select.cpp　L421–448</summary><pre><i>421</i> static void emitRow(SelectState&amp; st)
+<i>422</i> {
+<i>423</i>     SelectStmt&amp; q = *st.q;
+<i>424</i>     if (st.onlyRids) {
+<i>425</i>         st.matched.push_back(st.rids[0]);
+<i>426</i>         return;
+<i>427</i>     }
+<i>428</i> 
+<i>429</i>     Row orderKey;
+<i>430</i>     for (const OrderItem&amp; o : q.orderBy) {
+<i>431</i>         orderKey.push_back(valueOf(st, o.col));
+<i>432</i>     }
+<i>433</i> 
+<i>434</i>     if (!st.isAgg) {
+<i>435</i>         Row out;
+<i>436</i>         for (const SelectItem&amp; item : q.items) {
+<i>437</i>             if (item.star) {
+<i>438</i>                 for (const Row&amp; r : st.rows) {
+<i>439</i>                     out.insert(out.end(), r.begin(), r.end());
+<i>440</i>                 }
+<i>441</i>             } else {
+<i>442</i>                 out.push_back(valueOf(st, item.col));
+<i>443</i>             }
+<i>444</i>         }
+<i>445</i>         st.outRows.push_back(out);
+<i>446</i>         st.outKeys.push_back(orderKey);
+<i>447</i>         return;
+<i>448</i>     }</pre></details><details><summary>展开源码　src/query/select.cpp　L574–607</summary><pre><i>574</i>             }
+<i>575</i>             rows.push_back(out);
+<i>576</i>             keys.push_back(g.orderKey);
+<i>577</i>         }
+<i>578</i>     }
+<i>579</i> 
+<i>580</i>     // ORDER BY：对下标排序，稳定排序保证相等的行保持原来的顺序
+<i>581</i>     vector&lt;int&gt; order;
+<i>582</i>     for (int i = 0; i &lt; (int)rows.size(); i++) {
+<i>583</i>         order.push_back(i);
+<i>584</i>     }
+<i>585</i>     if (!q.orderBy.empty()) {
+<i>586</i>         stable_sort(order.begin(), order.end(), [&amp;](int x, int y) {
+<i>587</i>             for (int k = 0; k &lt; (int)q.orderBy.size(); k++) {
+<i>588</i>                 int c = compareValue(keys[x][k], keys[y][k]);
+<i>589</i>                 if (c != 0) {
+<i>590</i>                     return q.orderBy[k].desc ? c &gt; 0 : c &lt; 0;
+<i>591</i>                 }
+<i>592</i>             }
+<i>593</i>             return false;
+<i>594</i>         });
+<i>595</i>     }
+<i>596</i> 
+<i>597</i>     // OFFSET / LIMIT
+<i>598</i>     for (int i = q.offset; i &lt; (int)order.size(); i++) {
+<i>599</i>         if (q.limit &gt;= 0 &amp;&amp; (long long)r.rows.size() &gt;= q.limit) {
+<i>600</i>             break;
+<i>601</i>         }
+<i>602</i>         r.rows.push_back(rows[order[i]]);
+<i>603</i>     }
+<i>604</i>     return r;
+<i>605</i> }
+<i>606</i> 
+<i>607</i> // ======================= 对外的两个入口 =======================</pre></details><h3>分组是给每组维护一份草稿</h3><pre>SELECT sid,AVG(grade) FROM score GROUP BY sid;</pre><p>普通查询每得到一组符合条件的输入就可以保存一行输出。分组查询先算出组名，再找到这组自己的状态。这里用分组列的值拼出字符串作为映射的键，空值有独立标记。每碰到一条成绩，更新所属组的累计值。</p><table><tr><th>刚处理的记录</th><th>学号 1 的总和与计数</th><th>学号 2 的总和与计数</th></tr><tr><td>(1,90)</td><td>90 / 1</td><td>尚未创建</td></tr><tr><td>(1,85)</td><td>175 / 2</td><td>尚未创建</td></tr><tr><td>(2,88)</td><td>175 / 2</td><td>88 / 1</td></tr></table><p>最后 finishAggregate 才做除法，得出 87.50 和 88.00。保存总和与次数很重要。若把前两条的平均值与第三条再直接平均，第三条的权重就会变成一半，导致错误。COUNT(*) 每行都加一；COUNT(grade) 和 AVG(grade) 遇到空成绩会跳过。因此一组全为空时，COUNT(grade) 为 0，AVG 返回 NULL。</p><details><summary>展开源码　src/query/select.cpp　L449–469</summary><pre><i>449</i> 
+<i>450</i>     // 聚合：先看这一行属于哪个组（用 GROUP BY 列的值拼成一个字符串当组名）
+<i>451</i>     string groupName;
+<i>452</i>     for (const ColumnRef&amp; col : q.groupBy) {
+<i>453</i>         const Value&amp; v = valueOf(st, col);
+<i>454</i>         if (v.isNull) {
+<i>455</i>             groupName += &quot;N|&quot;;
+<i>456</i>         } else {
+<i>457</i>             groupName += &quot;V&quot; + valueToString(v) + &quot;|&quot;;
+<i>458</i>         }
+<i>459</i>     }
+<i>460</i> 
+<i>461</i>     Group&amp; g = st.groups[groupName];
+<i>462</i>     if (!g.started) {
+<i>463</i>         g.started = true;
+<i>464</i>         g.aggs.resize(q.items.size());
+<i>465</i>         g.first.resize(q.items.size());
+<i>466</i>         for (int i = 0; i &lt; (int)q.items.size(); i++) {
+<i>467</i>             if (!q.items[i].aggregate &amp;&amp; !q.items[i].star) {
+<i>468</i>                 g.first[i] = valueOf(st, q.items[i].col);
+<i>469</i>             }</pre></details><details><summary>展开源码　src/query/select.cpp　L479–529</summary><pre><i>479</i>         AggState&amp; a = g.aggs[i];
+<i>480</i>         if (item.countStar) {
+<i>481</i>             a.count++;
+<i>482</i>             continue;
+<i>483</i>         }
+<i>484</i> 
+<i>485</i>         const Value&amp; v = valueOf(st, item.col);
+<i>486</i>         if (v.isNull) {
+<i>487</i>             continue;   // 聚合函数忽略 NULL
+<i>488</i>         }
+<i>489</i>         a.count++;
+<i>490</i>         if (v.type == TYPE_INT) {
+<i>491</i>             a.intSum += v.i;
+<i>492</i>             a.floatSum += v.i;
+<i>493</i>         } else if (v.type == TYPE_FLOAT) {
+<i>494</i>             a.floatSum += v.f;
+<i>495</i>         }
+<i>496</i> 
+<i>497</i>         if (!a.hasBest) {
+<i>498</i>             a.best = v;
+<i>499</i>             a.hasBest = true;
+<i>500</i>         } else {
+<i>501</i>             int c = compareValue(v, a.best);
+<i>502</i>             if ((item.func == &quot;MIN&quot; &amp;&amp; c &lt; 0) || (item.func == &quot;MAX&quot; &amp;&amp; c &gt; 0)) {
+<i>503</i>                 a.best = v;
+<i>504</i>             }
+<i>505</i>         }
+<i>506</i>     }
+<i>507</i> }
+<i>508</i> 
+<i>509</i> static Value finishAggregate(SelectState&amp; st, const SelectItem&amp; item, const AggState&amp; a)
+<i>510</i> {
+<i>511</i>     if (item.func == &quot;COUNT&quot;) {
+<i>512</i>         return makeInt(a.count);
+<i>513</i>     }
+<i>514</i> 
+<i>515</i>     DataType type = st.tables[item.col.t]-&gt;meta.columns[item.col.c].type;
+<i>516</i>     if (a.count == 0) {
+<i>517</i>         return makeNull(type);
+<i>518</i>     }
+<i>519</i>     if (item.func == &quot;SUM&quot;) {
+<i>520</i>         if (type == TYPE_INT) {
+<i>521</i>             return makeInt(a.intSum);
+<i>522</i>         }
+<i>523</i>         return makeFloat(a.floatSum);
+<i>524</i>     }
+<i>525</i>     if (item.func == &quot;AVG&quot;) {
+<i>526</i>         return makeFloat(a.floatSum / a.count);
+<i>527</i>     }
+<i>528</i>     return a.best;   // MIN / MAX
+<i>529</i> }</pre></details><h3>让复杂条件回到普通的行判断</h3><pre>SELECT name FROM student WHERE id IN (SELECT sid FROM score WHERE grade &gt; 89);
+SELECT name FROM student WHERE name LIKE &#x27;A%&#x27;;</pre><p>第一句的内层查询不依赖外层学生，只返回一个值 1。绑定期间先执行它，把 IN 子查询换成常量列表，后面按列表比较。若两个学生成绩都超过 89，列表就有两个学号。它不会因此自动改成两次主键索引查找。</p><details><summary>展开源码　src/query/select.cpp　L137–159</summary><pre><i>137</i>         // 子查询和外面没有关系，先执行一遍，结果变成常量
+<i>138</i>         if (c.sub != nullptr) {
+<i>139</i>             QueryResult sub = runSelect(*c.sub);
+<i>140</i>             if (sub.header.size() != 1) {
+<i>141</i>                 throw runtime_error(&quot;Subquery must return exactly one column&quot;);
+<i>142</i>             }
+<i>143</i>             vector&lt;Value&gt; values;
+<i>144</i>             for (const Row&amp; r : sub.rows) {
+<i>145</i>                 values.push_back(r[0]);
+<i>146</i>             }
+<i>147</i> 
+<i>148</i>             if (c.op == OP_IN_SELECT) {
+<i>149</i>                 c.op = OP_IN_LIST;
+<i>150</i>                 c.list = values;
+<i>151</i>             } else if (values.size() == 1) {
+<i>152</i>                 c.op = c.subOp;            // a = (SELECT ...) 变成 a = 常量
+<i>153</i>                 c.rightValue = values[0];
+<i>154</i>             } else {
+<i>155</i>                 c.op = OP_IN_LIST;         // 子查询不是正好一行：条件一定不成立
+<i>156</i>                 c.list.clear();
+<i>157</i>             }
+<i>158</i>             c.sub = nullptr;
+<i>159</i>         }</pre></details><p>第二句里 A 必须逐字节匹配，百分号可以消费从零到多个字节，递归尝试剩余模式。下划线只消费一个字节，所以遇到 UTF-8 汉字时不能想当然地以为一个下划线能匹配一个汉字。</p><details><summary>展开源码　src/query/select.cpp　L194–233</summary><pre><i>194</i> static bool likeMatch(const string&amp; s, const string&amp; p, int i, int j)
+<i>195</i> {
+<i>196</i>     if (j == (int)p.size()) {
+<i>197</i>         return i == (int)s.size();
+<i>198</i>     }
+<i>199</i>     if (p[j] == &#x27;%&#x27;) {
+<i>200</i>         for (int k = i; k &lt;= (int)s.size(); k++) {
+<i>201</i>             if (likeMatch(s, p, k, j + 1)) {
+<i>202</i>                 return true;
+<i>203</i>             }
+<i>204</i>         }
+<i>205</i>         return false;
+<i>206</i>     }
+<i>207</i>     if (i &lt; (int)s.size() &amp;&amp; (p[j] == &#x27;_&#x27; || p[j] == s[i])) {
+<i>208</i>         return likeMatch(s, p, i + 1, j + 1);
+<i>209</i>     }
+<i>210</i>     return false;
+<i>211</i> }
+<i>212</i> 
+<i>213</i> static const Value&amp; valueOf(SelectState&amp; st, const ColumnRef&amp; col)
+<i>214</i> {
+<i>215</i>     return st.rows[col.t][col.c];
+<i>216</i> }
+<i>217</i> 
+<i>218</i> static bool checkCondition(SelectState&amp; st, const Condition&amp; c)
+<i>219</i> {
+<i>220</i>     const Value&amp; a = valueOf(st, c.left);
+<i>221</i>     if (c.op == OP_IS_NULL) {
+<i>222</i>         return a.isNull;
+<i>223</i>     }
+<i>224</i>     if (c.op == OP_NOT_NULL) {
+<i>225</i>         return !a.isNull;
+<i>226</i>     }
+<i>227</i>     if (a.isNull) {
+<i>228</i>         return false;   // NULL 和任何值比较都不成立
+<i>229</i>     }
+<i>230</i> 
+<i>231</i>     if (c.op == OP_LIKE) {
+<i>232</i>         return likeMatch(a.s, c.rightValue.s, 0, 0);
+<i>233</i>     }</pre></details><aside>空值实验　执行下面两句。第一句的普通比较遇到 NULL 就不能通过。第二句显式检查是否有值，目前两个学生都保留。这里讲的是 WHERE 如何决定保留一行。</aside><pre>SELECT name FROM student WHERE age = NULL;
+SELECT name FROM student WHERE age IS NOT NULL;</pre><h2 id="c10"><small>第 10 讲</small>更新、删除与外键级联</h2><h3>找目标和修改目标分成两步</h3><details><summary>展开源码　src/query/select.cpp　L619–631</summary><pre><i>619</i> vector&lt;RID&gt; Executor::matchRows(Table* t, const vector&lt;Condition&gt;&amp; where)
+<i>620</i> {
+<i>621</i>     SelectStmt q;
+<i>622</i>     q.tables.push_back(t-&gt;meta.name);
+<i>623</i>     q.where = where;
+<i>624</i> 
+<i>625</i>     SelectState st;
+<i>626</i>     st.q = &amp;q;
+<i>627</i>     st.onlyRids = true;
+<i>628</i>     bindSelect(st);
+<i>629</i>     enumerate(st, 0);
+<i>630</i>     return st.matched;
+<i>631</i> }</pre></details><p>UPDATE 和 DELETE 都需要找到符合 WHERE 的记录。matchRows 构造一个简化的查询，设置 onlyRids，再使用相同的绑定和枚举。emitRow 遇到标记就只保存位置。先收集位置能避免一边遍历同一个索引一边改动它。这份清单的用途与 SELECT 给用户看的列不同。</p><h3>改名字时，主键索引为什么也要写</h3><pre>UPDATE student SET name = &#x27;Alice Lee&#x27; WHERE id = 1;
+SELECT name FROM student WHERE id = 1;</pre><p>名字增加了 4 字节。RecordFile::update 遇到记录增长会先删除再插入。它可能复用槽，也可能换页。Table 无法预先假定地址不变，所以先按旧键和旧 RID 删除原索引项，接收数据层返回的 newRid，再把每个新键和 newRid 配对。即使键值仍是 1，指向的位置也可能不同。</p><details><summary>展开源码　src/record/record_file.cpp　L175–193</summary><pre><i>175</i> RID RecordFile::update(RID rid, const vector&lt;char&gt;&amp; rec)
+<i>176</i> {
+<i>177</i>     file-&gt;readPage(rid.page, page);
+<i>178</i>     int len = slotLength(page, rid.slot);
+<i>179</i> 
+<i>180</i>     if ((int)rec.size() &lt;= len) {
+<i>181</i>         // 新记录不比原来长，直接原地覆盖
+<i>182</i>         int off = slotOffset(page, rid.slot);
+<i>183</i>         memcpy(page + off, rec.data(), rec.size());
+<i>184</i>         setSlot(page, rid.slot, off, rec.size());
+<i>185</i>         file-&gt;writePage(rid.page, page);
+<i>186</i>         return rid;
+<i>187</i>     }
+<i>188</i>     else {
+<i>189</i>         // 变长了放不下：删掉旧的，重新插入
+<i>190</i>         erase(rid);
+<i>191</i>         return insert(rec);
+<i>192</i>     }
+<i>193</i> }</pre></details><details><summary>展开源码　src/system/table.cpp　L155–175</summary><pre><i>155</i> RID Table::updateRow(RID rid, const Row&amp; oldRow, const Row&amp; newRow)
+<i>156</i> {
+<i>157</i>     // 简单做法：先删掉旧值的索引项，改完记录后再按新值插回去
+<i>158</i>     // （记录变长放不下时 RID 会变，所以插回去要用新的 RID）
+<i>159</i>     for (int i = 0; i &lt; (int)trees.size(); i++) {
+<i>160</i>         Key key;
+<i>161</i>         if (makeKey(i, oldRow, key)) {
+<i>162</i>             trees[i]-&gt;erase(key, rid);
+<i>163</i>         }
+<i>164</i>     }
+<i>165</i> 
+<i>166</i>     RID newRid = data-&gt;update(rid, encodeRow(newRow));
+<i>167</i> 
+<i>168</i>     for (int i = 0; i &lt; (int)trees.size(); i++) {
+<i>169</i>         Key key;
+<i>170</i>         if (makeKey(i, newRow, key)) {
+<i>171</i>             trees[i]-&gt;insert(key, newRid);
+<i>172</i>         }
+<i>173</i>     }
+<i>174</i>     return newRid;
+<i>175</i> }</pre></details><h3>改学号时，还要处理另一张表</h3><pre>UPDATE student SET id = 3 WHERE id = 1;
+SELECT * FROM score;</pre><p>先取 oldRow 和 newRow 比较主键列。只有主键变化才进入查找子行的分支。findChildRows 用旧学号 1 在子表外键索引中查出两条成绩。一定要用旧值，因为此时成绩中的 sid 尚未更新。若存在引用且没有允许级联更新，就会拒绝操作。</p><details><summary>展开源码　src/query/executor.cpp　L140–167</summary><pre><i>140</i> vector&lt;Executor::ChildRows&gt; Executor::findChildRows(Table* parent, const Row&amp; row)
+<i>141</i> {
+<i>142</i>     vector&lt;ChildRows&gt; result;
+<i>143</i>     for (Table* child : catalog.allTables()) {
+<i>144</i>         for (const ForeignKey&amp; fk : child-&gt;meta.foreignKeys) {
+<i>145</i>             if (!sameName(fk.refTable, parent-&gt;meta.name)) {
+<i>146</i>                 continue;
+<i>147</i>             }
+<i>148</i> 
+<i>149</i>             Key key;
+<i>150</i>             key.n = fk.refColumns.size();
+<i>151</i>             for (int j = 0; j &lt; key.n; j++) {
+<i>152</i>                 key.v[j] = row[parent-&gt;meta.findColumn(fk.refColumns[j])].i;
+<i>153</i>             }
+<i>154</i> 
+<i>155</i>             ChildRows cr;
+<i>156</i>             cr.child = child;
+<i>157</i>             cr.fk = fk;
+<i>158</i>             cr.rids = child-&gt;lookup(child-&gt;meta.findIndex(fk.name), key);
+<i>159</i>             if (!cr.rids.empty()) {
+<i>160</i>                 result.push_back(cr);
+<i>161</i>             }
+<i>162</i>         }
+<i>163</i>     }
+<i>164</i>     return result;
+<i>165</i> }
+<i>166</i> 
+<i>167</i> // ======================= INSERT =======================</pre></details><details><summary>展开源码　src/query/executor.cpp　L278–315</summary><pre><i>278</i>             if (!sameValue(oldRow[c], newRow[c])) {
+<i>279</i>                 keyChanged = true;
+<i>280</i>             }
+<i>281</i>         }
+<i>282</i> 
+<i>283</i>         // 主键变了：看看有没有子表的行引用旧的主键
+<i>284</i>         vector&lt;ChildRows&gt; children;
+<i>285</i>         if (keyChanged) {
+<i>286</i>             children = findChildRows(t, oldRow);
+<i>287</i>             for (const ChildRows&amp; cr : children) {
+<i>288</i>                 if (!cr.fk.onUpdateCascade) {
+<i>289</i>                     throw runtime_error(&quot;Cannot delete or update a parent row: a foreign key constraint fails (&quot;
+<i>290</i>                                         + cr.child-&gt;meta.name + &quot;.&quot; + cr.fk.name + &quot;)&quot;);
+<i>291</i>                 }
+<i>292</i>             }
+<i>293</i>         }
+<i>294</i> 
+<i>295</i>         checkRow(t, newRow, &amp;rid);
+<i>296</i>         t-&gt;updateRow(rid, oldRow, newRow);
+<i>297</i> 
+<i>298</i>         // 级联更新：把子表里的外键列改成新的主键值
+<i>299</i>         for (const ChildRows&amp; cr : children) {
+<i>300</i>             for (RID r : cr.rids) {
+<i>301</i>                 Row childOld;
+<i>302</i>                 if (!cr.child-&gt;getRow(r, childOld)) {
+<i>303</i>                     continue;
+<i>304</i>                 }
+<i>305</i>                 Row childNew = childOld;
+<i>306</i>                 for (int j = 0; j &lt; (int)cr.fk.columns.size(); j++) {
+<i>307</i>                     int from = t-&gt;meta.findColumn(cr.fk.refColumns[j]);
+<i>308</i>                     int to = cr.child-&gt;meta.findColumn(cr.fk.columns[j]);
+<i>309</i>                     childNew[to] = newRow[from];
+<i>310</i>                 }
+<i>311</i>                 cr.child-&gt;updateRow(r, childOld, childNew);
+<i>312</i>             }
+<i>313</i>         }
+<i>314</i>         count++;
+<i>315</i>     }</pre></details><p>检查通过后更新父表，再用新主键覆盖对应子行中的外键。其他列保持原样。成绩从 (1,90)、(1,85)、(2,88) 变为 (3,90)、(3,85)、(2,88)。普通的改名没有触发这个过程。</p><h3>删除时先处理子行</h3><pre>DELETE FROM student WHERE id = 3;
+SELECT * FROM score;
+SELECT * FROM student;</pre><p>现在引用 3 的两条成绩必须跟着删除。deleteWithCascade 沿引用关系先处理子行，再删父行。Table::deleteRow 在单表内部清理索引项，最后清掉记录槽。学生表剩下 Bob，成绩表只剩 (2,88)。这个顺序维护了正常执行下的引用关系。多个文件先后更新，代码没有提供中途断电后整组操作自动撤销的保证。</p><details><summary>展开源码　src/query/executor.cpp　L189–217</summary><pre><i>189</i> void Executor::deleteWithCascade(Table* t, RID rid, const Row&amp; row)
+<i>190</i> {
+<i>191</i>     vector&lt;ChildRows&gt; children = findChildRows(t, row);
+<i>192</i> 
+<i>193</i>     // 还有子表的行引用它，而且外键不是 ON DELETE CASCADE，就不能删
+<i>194</i>     for (const ChildRows&amp; cr : children) {
+<i>195</i>         for (RID r : cr.rids) {
+<i>196</i>             bool itself = (cr.child == t &amp;&amp; sameRID(r, rid));
+<i>197</i>             if (!itself &amp;&amp; !cr.fk.onDeleteCascade) {
+<i>198</i>                 throw runtime_error(&quot;Cannot delete or update a parent row: a foreign key constraint fails (&quot;
+<i>199</i>                                     + cr.child-&gt;meta.name + &quot;.&quot; + cr.fk.name + &quot;)&quot;);
+<i>200</i>             }
+<i>201</i>         }
+<i>202</i>     }
+<i>203</i> 
+<i>204</i>     t-&gt;deleteRow(rid, row);
+<i>205</i> 
+<i>206</i>     // 级联删除：引用它的子表行也一起删
+<i>207</i>     for (const ChildRows&amp; cr : children) {
+<i>208</i>         for (RID r : cr.rids) {
+<i>209</i>             Row childRow;
+<i>210</i>             if (cr.child-&gt;getRow(r, childRow)) {
+<i>211</i>                 deleteWithCascade(cr.child, r, childRow);
+<i>212</i>             }
+<i>213</i>         }
+<i>214</i>     }
+<i>215</i> }
+<i>216</i> 
+<i>217</i> QueryResult Executor::deleteRows(Statement&amp; s)</pre></details><details><summary>展开源码　src/system/table.cpp　L144–154</summary><pre><i>144</i> void Table::deleteRow(RID rid, const Row&amp; row)
+<i>145</i> {
+<i>146</i>     for (int i = 0; i &lt; (int)trees.size(); i++) {
+<i>147</i>         Key key;
+<i>148</i>         if (makeKey(i, row, key)) {
+<i>149</i>             trees[i]-&gt;erase(key, rid);
+<i>150</i>         }
+<i>151</i>     }
+<i>152</i>     data-&gt;erase(rid);
+<i>153</i> }
+<i>154</i> </pre></details><aside>验证持久化　输入 exit 回到刚才的终端。再次运行 ./mydb --data_dir &quot;$D&quot;。输入 USE school; 再执行 SELECT * FROM score;。如果还是 (2,88)，说明这个例子的修改在进程退出后仍能读到。不要重新创建空目录。</aside><h2 id="c11"><small>第 11 讲</small>从现场结果回到源码</h2><h3>怎样读批量导入</h3><p>LOAD 的主要成本来自大量重复工作。逐行执行完整 INSERT 时，每次都要维护现有索引。loadFile 则按行读文件，把逗号分开的字段按列类型转换，调用 appendRowNoIndex 先写记录，最后统一 rebuildAllIndexes。当前切分没有处理引号内逗号，也没有沿用 insertRows 的整套逐行约束检查。准备演示数据时应选格式规整、满足约束的文件。</p><details><summary>展开源码　src/query/executor.cpp　L341–378</summary><pre><i>341</i>         vector&lt;string&gt; parts;
+<i>342</i>         string cur;
+<i>343</i>         for (char ch : line) {
+<i>344</i>             if (ch == &#x27;,&#x27;) {
+<i>345</i>                 parts.push_back(cur);
+<i>346</i>                 cur = &quot;&quot;;
+<i>347</i>             } else {
+<i>348</i>                 cur += ch;
+<i>349</i>             }
+<i>350</i>         }
+<i>351</i>         parts.push_back(cur);
+<i>352</i>         if (parts.size() != cols.size()) {
+<i>353</i>             throw runtime_error(&quot;Line &quot; + to_string(count + 1) + &quot;: column count doesn&#x27;t match&quot;);
+<i>354</i>         }
+<i>355</i> 
+<i>356</i>         Row row;
+<i>357</i>         for (int i = 0; i &lt; (int)cols.size(); i++) {
+<i>358</i>             Value v;
+<i>359</i>             if (parts[i] == &quot;NULL&quot;) {
+<i>360</i>                 v = makeNull(cols[i].type);
+<i>361</i>             } else if (cols[i].type == TYPE_INT) {
+<i>362</i>                 v = makeInt(stoll(parts[i]));
+<i>363</i>             } else if (cols[i].type == TYPE_FLOAT) {
+<i>364</i>                 v = makeFloat(stod(parts[i]));
+<i>365</i>             } else {
+<i>366</i>                 v = makeString(parts[i], cols[i].type);
+<i>367</i>             }
+<i>368</i>             castValue(cols[i], v);
+<i>369</i>             row.push_back(v);
+<i>370</i>         }
+<i>371</i> 
+<i>372</i>         // 先只写数据，全部写完再统一建索引，比一条条插索引快得多
+<i>373</i>         t-&gt;appendRowNoIndex(row);
+<i>374</i>         count++;
+<i>375</i>     }
+<i>376</i> 
+<i>377</i>     t-&gt;rebuildAllIndexes();
+<i>378</i>     return affectedRows(count);</pre></details><p>BPlusTree::build 拿到键和 RID 的集合，先排序，再从左向右形成叶层，随后逐层组织父节点。对比第六讲的逐条分裂，批建一次就知道完整顺序，代价是排序前需要保存这些项。</p><details><summary>展开源码　src/index/bplus_tree.cpp　L339–370</summary><pre><i>339</i> void BPlusTree::build(const string&amp; path, int keyCols, vector&lt;IndexEntry&gt;&amp; entries)
+<i>340</i> {
+<i>341</i>     sort(entries.begin(), entries.end(), [](const IndexEntry&amp; a, const IndexEntry&amp; b) {
+<i>342</i>         return compareKey(a.key, b.key) &lt; 0;
+<i>343</i>     });
+<i>344</i> 
+<i>345</i>     PageFile::create(path);
+<i>346</i>     PageFile f(path);
+<i>347</i>     char buf[PAGE_SIZE];
+<i>348</i>     memset(buf, 0, PAGE_SIZE);
+<i>349</i>     f.appendPage(buf);   // 第 0 页先占位，最后再写文件头
+<i>350</i> 
+<i>351</i>     int leafCap = (PAGE_SIZE - NODE_HEAD) / (keyCols * 8 + 8);
+<i>352</i>     int innerCap = (PAGE_SIZE - NODE_HEAD - 4) / (keyCols * 8 + 4);
+<i>353</i> 
+<i>354</i>     // 当前这一层每个节点的页号，以及它管的第一个键
+<i>355</i>     vector&lt;int&gt; level;
+<i>356</i>     vector&lt;Key&gt; firstKey;
+<i>357</i> 
+<i>358</i>     // 1. 先把排好序的项依次装进叶子（叶子按顺序放在第 1、2、3... 页）
+<i>359</i>     int n = entries.size();
+<i>360</i>     int leafCount = (n + leafCap - 1) / leafCap;
+<i>361</i>     if (leafCount == 0) {
+<i>362</i>         leafCount = 1;   // 空表也要有一个空叶子当根
+<i>363</i>     }
+<i>364</i>     for (int j = 0; j &lt; leafCount; j++) {
+<i>365</i>         Node leaf;
+<i>366</i>         leaf.leaf = true;
+<i>367</i>         int from = j * leafCap;
+<i>368</i>         int to = min(n, from + leafCap);
+<i>369</i>         for (int i = from; i &lt; to; i++) {
+<i>370</i>             leaf.keys.push_back(entries[i].key);</pre></details><h3>怎样把 CI 开关对应到学过的代码</h3><p>项目根目录 testcase.yml 写明编译命令、可执行文件和启用的测例组。测例组名决定评测覆盖面；它不会替程序实现功能。本地可以用独立临时目录查看批处理协议。先退出 mydb，再输入下面这行终端命令。</p><pre>./mydb -b --data_dir &quot;$(mktemp -d)&quot; &lt; study/practice.sql</pre><table><tr><th>配置名</th><th>观察哪一种变化</th><th>回到哪里看</th></tr><tr><td>mj / mjo</td><td>表数增加时内层执行次数</td><td>第八讲 enumerate 和 getBound</td></tr><tr><td>aggregate / group</td><td>多行合成较少的行</td><td>第九讲 emitRow、finishAggregate</td></tr><tr><td>fuzzy / nest</td><td>模式匹配与非相关子查询</td><td>第九讲 checkCondition、bindSelect</td></tr><tr><td>order</td><td>先后顺序和分页范围</td><td>第九讲 makeResult</td></tr><tr><td>date</td><td>日期文本进入表之前是否合法</td><td>common/value.cpp 中的 castValue</td></tr><tr><td>unique / null</td><td>重复键、缺失值与普通比较</td><td>第四讲 checkRow 和第九讲</td></tr></table><p>日期的典型边界是 2024 年 2 月 29 日有效，2023 年同一天无效。日期校验发生在转换阶段。唯一索引则依赖能否构造键。makeKey 遇到 NULL 会跳过该键，因此带空值的唯一列与必须非空的主键表现不同。</p><details><summary>展开源码　src/common/value.cpp　L163–188</summary><pre><i>163</i> bool isValidDate(const string&amp; s)
+<i>164</i> {
+<i>165</i>     if (s.size() != 10 || s[4] != &#x27;-&#x27; || s[7] != &#x27;-&#x27;) {
+<i>166</i>         return false;
+<i>167</i>     }
+<i>168</i>     for (int i = 0; i &lt; 10; i++) {
+<i>169</i>         if (i == 4 || i == 7) continue;
+<i>170</i>         if (!isdigit((unsigned char)s[i])) {
+<i>171</i>             return false;
+<i>172</i>         }
+<i>173</i>     }
+<i>174</i> 
+<i>175</i>     int year = stoi(s.substr(0, 4));
+<i>176</i>     int month = stoi(s.substr(5, 2));
+<i>177</i>     int day = stoi(s.substr(8, 2));
+<i>178</i>     if (month &lt; 1 || month &gt; 12) {
+<i>179</i>         return false;
+<i>180</i>     }
+<i>181</i> 
+<i>182</i>     int days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+<i>183</i>     bool leap = (year % 4 == 0 &amp;&amp; year % 100 != 0) || year % 400 == 0;
+<i>184</i>     if (leap) {
+<i>185</i>         days[1] = 29;
+<i>186</i>     }
+<i>187</i>     return day &gt;= 1 &amp;&amp; day &lt;= days[month - 1];
+<i>188</i> }</pre></details><details><summary>展开源码　src/system/table.cpp　L209–222</summary><pre><i>209</i> bool Table::makeKey(int indexNo, const Row&amp; row, Key&amp; key)
+<i>210</i> {
+<i>211</i>     const vector&lt;int&gt;&amp; pos = keyPos[indexNo];
+<i>212</i>     key.n = pos.size();
+<i>213</i>     for (int j = 0; j &lt; (int)pos.size(); j++) {
+<i>214</i>         const Value&amp; v = row[pos[j]];
+<i>215</i>         if (v.isNull) {
+<i>216</i>             return false;   // NULL 不进索引
+<i>217</i>         }
+<i>218</i>         key.v[j] = v.i;
+<i>219</i>     }
+<i>220</i>     return true;
+<i>221</i> }
+<i>222</i> </pre></details><h3>排错时从最早出错的位置开始</h3><table><tr><th>现象</th><th>第一处检查</th><th>接下来怎么缩小范围</th></tr><tr><td>合法列名报错</td><td>bindColumn</td><td>对比 FROM 里的表及列名</td></tr><tr><td>按 id 查不到，扫描却能看到</td><td>useIndex</td><td>核对键、RID 和写入时的索引维护</td></tr><tr><td>连接漏掉第二条成绩</td><td>findEqual</td><td>检查相等键是否跨叶，递归返回后循环有无继续</td></tr><tr><td>行数对、均值错</td><td>emitRow</td><td>先手算总和和非空计数，再看除法</td></tr><tr><td>重启后看不到表</td><td>main 与 Catalog</td><td>核对数据目录和 USE 是否相同</td></tr></table><aside>本地示例只覆盖书中这些输入。它没有执行课程的全量测例，也不能推出正式分数。先做到看到一条结果能指出负责的函数，再在练习室里随机抽题。</aside><h2 id="c12"><small>第 12 讲</small>把一次查询完整讲出来</h2><h3>第一次复述，先说数据怎样变化</h3><p>回到最初的查询。用户输入的是一串字符。解析后，程序知道要从 student 取 name，限制是年龄和学号。绑定后，三个列名有了表号和列号。主键树用键 1 找到记录的位置。记录层读出一段字节，表层解码成一行。执行器检查年龄，抽出姓名，最后终端显示 Alice。</p><h3>第二次复述，把每个决定落到函数</h3><table><tr><th>要解释的动作</th><th>建议先打开</th><th>需要在代码里指出的证据</th></tr><tr><td>SQL 变成对象</td><td>parser.cpp · parseSelect</td><td>选择项、表、条件分别保存</td></tr><tr><td>名字变成编号</td><td>select.cpp · bindColumn</td><td>ColumnRef 的 t 和 c</td></tr><tr><td>选一条访问路径</td><td>select.cpp · useIndex</td><td>完整等值循环在范围循环前</td></tr><tr><td>读到完整一行</td><td>table.cpp · getRow</td><td>由 RID 读字节并 decodeRow</td></tr><tr><td>输出一行</td><td>select.cpp · emitRow</td><td>投影和排序键分开保存</td></tr><tr><td>修改以后仍可查</td><td>table.cpp · updateRow</td><td>用 newRid 写回各棵树</td></tr></table><h3>第三次复述，只改变一个条件</h3><p>把 id = 1 换成 id = 9，观察空的 RID 列表；把 age &gt; 18 换成 age &gt; 20，观察找到记录后又过滤；去掉主键条件，观察范围访问；换成 name LIKE &#x27;A%&#x27;，观察按页扫描。改变一个条件后，入口和输出框架仍在，访问路径或最终判断发生变化。这是检验自己是否读懂代码最直接的方法。</p><aside>转入练习室　读完第 2–3 讲练“入口与解析”；第 4、10 讲练“库表与约束”；第 5、6 讲分别对应记录和树；第 7–8 讲练“查询与连接”；第 9、11 讲复习选做 CI。先说清一条路径，再展开答案和队友追问。</aside><h3>选读附记，最后一个现场实验</h3><p>核心程序可以独立完成上面的过程。另一个 Python 示例从 mydb 的 lab.notes 读取编号和文本，在本机把文本和问题各自编码成 512 个数字。将每个向量除以自己的长度后，两个单位向量的点积就等于夹角余弦。每个文本块都参与打分，按分数从高到低取前 k 条，阈值还可以排除低分项。</p><details><summary>展开源码　tools/semantic/vector.py　L58–80</summary><pre><i> 58</i>     def encode(self, texts):
+<i> 59</i>         tokens = self.tokenizer.encode_batch(texts)
+<i> 60</i>         if len(tokens[0].ids) &gt; 512:
+<i> 61</i>             raise ValueError(&#x27;请把长文分段，每行含特殊符号至多 512 个 token&#x27;)
+<i> 62</i>         inputs = {&#x27;input_ids&#x27;: [t.ids for t in tokens],
+<i> 63</i>                   &#x27;attention_mask&#x27;: [t.attention_mask for t in tokens],
+<i> 64</i>                   &#x27;token_type_ids&#x27;: [t.type_ids for t in tokens]}
+<i> 65</i>         for key in inputs:
+<i> 66</i>             inputs[key] = np.asarray(inputs[key], dtype=np.int64)
+<i> 67</i>         hidden = self.session.run(None, inputs)[0]
+<i> 68</i>         vectors = hidden[:, 0, :]
+<i> 69</i>         return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+<i> 70</i> 
+<i> 71</i> 
+<i> 72</i> def search(encoder, rows, vectors, question, k, minimum):
+<i> 73</i>     query = encoder.encode([&#x27;为这个句子生成表示以用于检索相关文章：&#x27; + question])[0]
+<i> 74</i>     scores = vectors @ query
+<i> 75</i>     result = []
+<i> 76</i>     for i in np.argsort(-scores, kind=&#x27;stable&#x27;):
+<i> 77</i>         if scores[i] &gt;= minimum:
+<i> 78</i>             number, text = rows[i]
+<i> 79</i>             result.append([number, float(scores[i]), text])
+<i> 80</i>     return result[:k]</pre></details><p>假设两段文字分别是“允许删除”和“不允许删除”，它们用词很接近，向量也可能很接近。按相似度排名无法保证正确判断这两句话的真假。这个脚本是外部检索原型，未加入 Parser 和 Executor。读完核心代码后，有需要再到现场演练第 09 步操作。</p><footer>已读完本册？打开同目录的《答辩手册.html》，按章节练习。<a href="答辩手册.html">进入答辩练习室 →</a></footer></main>
+<script>
+const hs=[...document.querySelectorAll('h2')],as=document.querySelectorAll('nav a');
+function sync(){let i=hs.filter(h=>h.getBoundingClientRect().top<120).length-1;as.forEach((a,j)=>a.classList.toggle('active',j===i))}
+onscroll=sync;sync();
+function demo(i,title,rows){
+let el=document.createElement('article');hs[i-1].after(el);el.innerHTML='<strong>'+title+'</strong><br>'+rows.map(r=>'<button>'+r[0]+'</button>').join(' ')+'<p></p>';
+let bs=el.querySelectorAll('button');bs.forEach((b,j)=>b.onclick=()=>{bs.forEach(x=>x.classList.toggle('on',x===b));el.querySelector('p').textContent=rows[j][1]});bs[0].click()}
+demo(7,'换一个 WHERE，观察候选行（示意，保留年龄索引）',[['age > 18 AND id = 1','主键等值定位 Alice，读 1 行。20 > 18 成立，输出 Alice。'],['age > 20 AND id = 1','仍然定位 Alice，读 1 行。20 > 20 不成立，输出 0 行。'],['id = 9','树中没有 9，返回空候选集。无需回表，输出 0 行。'],['age > 20','年龄索引从 21 开始，回表读 Bob。'],["name LIKE 'A%'","没有适用的索引。扫描两行，留下 Alice。"]])
+demo(8,'逐步观察递归栈（示意，限定 student.id = 1）',[['① 外层','depth = 0，用主键找到 Alice。检查 id = 1 成立，进入下一层。'],['② 内层','depth = 1，sid = student.id 变成 sid = 1。外键索引返回两条记录的位置。'],['③ 第一条','depth = 2，当前组合为 Alice 和 (1,90)。输出 Alice,90，返回内层。'],['④ 第二条','depth = 2，保留 Alice，换成 (1,85)。再输出 Alice,85。'],['⑤ 返回','内层候选已用完，退回外层。外层也没有更多候选，开始整理结果。']])
+</script></html>
